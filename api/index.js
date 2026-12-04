@@ -3,7 +3,7 @@ import { checkSlotAvailability, createSlotHold, confirmBookingWithPayment, valid
 import {
   sqliteSaveTicket, sqliteGetTickets, sqliteUpsertDailySummary, sqliteGetDailySummaries,
   sqliteCacheOnlineBookings, sqliteCheckInOnlineBookingOffline, sqliteGetPendingSyncItems,
-  sqliteMarkQueueItemDone, sqliteGetStats
+  sqliteMarkQueueItemDone, sqliteGetStats, sqliteUpsertActivityAbstracts, sqliteGetActivityAbstracts
 } from './sqliteDb.js';
 import cors from 'cors';
 import Razorpay from 'razorpay';
@@ -1048,6 +1048,57 @@ app.post('/api/sync/batch', (req, res) => {
     res.json({ success: true, processedCount, serverTime: new Date().toISOString() });
   } catch (err) {
     console.error('[sync-batch error]', err);
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+// ─── ABSTRACT ACTIVITY SALES ENDPOINTS (ASIA/KOLKATA 3-MONTH VALIDATION) ─────
+const getKolkataTodayStr = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+const getKolkataThreeMonthsAgoStr = () => {
+  const today = getKolkataTodayStr();
+  const [y, m, d] = today.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1 - 3, d)).toISOString().slice(0, 10);
+};
+
+app.post('/api/abstract-sales/batch', (req, res) => {
+  try {
+    const { rows } = req.body || {};
+    if (!Array.isArray(rows)) {
+      return res.status(400).json({ success: false, message: 'rows array required' });
+    }
+    const upserted = sqliteUpsertActivityAbstracts(rows);
+    res.json({ success: true, upserted });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.get('/api/abstract-sales', (req, res) => {
+  try {
+    const { startDate, endDate, mode = 'online' } = req.query;
+    const today = getKolkataTodayStr();
+    const minDate = getKolkataThreeMonthsAgoStr();
+    const from = String(startDate || today);
+    const to = String(endDate || today);
+
+    if (mode === 'online') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+        return res.status(400).json({ success: false, message: 'Invalid date format. Use YYYY-MM-DD.' });
+      }
+      if (from > to) {
+        return res.status(400).json({ success: false, message: 'From Date cannot be later than To Date.' });
+      }
+      if (from < minDate) {
+        return res.status(400).json({ success: false, message: `Online dashboard restricts dates to latest rolling 3 months (from ${minDate}).` });
+      }
+      if (to > today) {
+        return res.status(400).json({ success: false, message: `Future dates beyond ${today} are not allowed.` });
+      }
+    }
+
+    const rows = sqliteGetActivityAbstracts(from, to);
+    res.json({ success: true, rows, minDate, maxDate: today });
+  } catch (err) {
     res.status(500).json({ success: false, error: String(err) });
   }
 });

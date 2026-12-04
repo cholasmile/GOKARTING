@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { 
   User, UserRole, Activity, FoodVendor, MenuItem, 
   InventoryItem, Booking, Ticket, FoodOrder, Payment, 
@@ -19,6 +19,16 @@ import { db } from '../db/db';
 import { syncEngine, SyncStatus } from '../lib/syncEngine';
 import { generateOfflineId, requestPersistentStorage } from '../lib/deviceSetup';
 import { salesSummaryEngine } from '../lib/salesSummaryEngine';
+import { abstractSalesEngine } from '../lib/abstractSalesEngine';
+import {
+  safeSelect,
+  fetchPaginatedTable,
+  queryCache,
+  CACHE_TTL,
+  getDateDaysAgo,
+  devLog,
+  PaginatedResult
+} from '../lib/supabaseQueryHelper';
 import { INITIAL_USERS, INITIAL_ACTIVITIES, INITIAL_COMBO_PACKS, INITIAL_FOOD_VENDORS, INITIAL_GIFT_ITEMS } from '../data/initialData';
 
 interface AppContextProps {
@@ -296,6 +306,25 @@ interface AppContextProps {
   // Utility Actions
   sendMockNotification: (recipient: string, title: string, body: string, channel: 'email' | 'sms' | 'whatsapp') => void;
   resetAllData: () => void;
+
+  // Paginated Cloud/Local Query Helpers & Daily Closing Sync
+  fetchPaginatedTransactions: (opts: {
+    page: number;
+    pageSize: number;
+    startDate?: string;
+    endDate?: string;
+    method?: string;
+    searchTerm?: string;
+  }) => Promise<PaginatedResult<Payment>>;
+  fetchPaginatedTickets: (opts: {
+    page: number;
+    pageSize: number;
+    startDate?: string;
+    endDate?: string;
+    status?: string;
+    searchTerm?: string;
+  }) => Promise<PaginatedResult<Ticket>>;
+  triggerDailyClosingSync: () => Promise<{ syncedCount: number; lastSyncedAt: string }>;
 }
 
 const AppContext = createContext<AppContextProps | undefined>(undefined);
@@ -414,13 +443,13 @@ const synthesizePayments = (currentPayments: Payment[], currentBookings: Booking
 
   currentBookings.forEach(b => {
     const key = `b_${b.id}`;
-    if (!paymentMap.has(key)) {
-      const isPaid = b.paymentStatus === 'paid';
-      const isPending = b.paymentStatus === 'pending' || (b.paymentStatus as string) === 'processing';
-      const isRefunded = b.paymentStatus === 'refunded';
-      const isFailed = b.paymentStatus === 'failed';
-      const isCancelled = b.paymentStatus === 'cancelled';
+    const isPaid = b.paymentStatus === 'paid';
+    const isPending = b.paymentStatus === 'pending' || (b.paymentStatus as string) === 'processing';
+    const isRefunded = b.paymentStatus === 'refunded';
+    const isFailed = b.paymentStatus === 'failed';
+    const isCancelled = b.paymentStatus === 'cancelled';
 
+    if (!paymentMap.has(key)) {
       const rawMethod = (b as any).paymentMethod || (b.discountType === 'cash' ? 'cash' : 'upi');
       const methodVal = typeof rawMethod === 'string' ? rawMethod.toLowerCase() : 'cash';
       const statusVal = isPaid ? 'paid' : isPending ? 'pending' : isRefunded ? 'refunded' : isFailed ? 'failed' : isCancelled ? 'cancelled' : 'paid';
@@ -445,6 +474,25 @@ const synthesizePayments = (currentPayments: Payment[], currentBookings: Booking
         counterId: 'counter_1'
       };
       paymentMap.set(key, synth);
+    } else {
+      const existing = paymentMap.get(key)!;
+      if (isPaid && (existing.status === 'pending' || (existing.status as string) === 'processing')) {
+        const paidAt = existing.paid_at || b.updatedAt || b.bookingDate || existing.timestamp;
+        paymentMap.set(key, {
+          ...existing,
+          status: 'paid',
+          payment_status: 'PAID',
+          paid_at: paidAt,
+          updatedAt: b.updatedAt || existing.updatedAt || paidAt
+        });
+      } else if (isRefunded && existing.status !== 'refunded') {
+        paymentMap.set(key, {
+          ...existing,
+          status: 'refunded',
+          payment_status: 'REFUNDED',
+          updatedAt: b.updatedAt || existing.updatedAt
+        });
+      }
     }
   });
 
@@ -502,12 +550,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [isRealtimeActive, setIsRealtimeActive] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>(() => syncEngine.getLastSyncTime());
 
+  const isPullingRef = useRef(false);
+  const lastPullAtRef = useRef(0);
+
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      console.log('[AppContext] Online event: flushing queue and pulling unified sync');
+      devLog('[AppContext] Online event: flushing queue and pulling unified sync');
       syncEngine.triggerSync();
-      pullUnifiedSync();
+      pullUnifiedSync(false);
     };
     const handleOffline = () => setIsOnline(false);
     window.addEventListener('online', handleOnline);
@@ -521,8 +572,10 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
 
     const unsubscribeSyncCompleted = syncEngine.onSyncCompleted((syncedCount) => {
-      console.log(`[AppContext] Sync completed notification received (${syncedCount} records). Refreshing UI state...`);
-      pullUnifiedSync();
+      if (syncedCount > 0) {
+        devLog(`[AppContext] Sync completed (${syncedCount} records). Refreshing state...`);
+        pullUnifiedSync(false);
+      }
     });
 
     const unsubscribeChanges = syncEngine.subscribeToChanges((event) => {
@@ -846,11 +899,14 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     return synthesizePayments(loadedPayments, realBookings, realOrders);
   });
 
-  // Auto-sync payments whenever bookings or orders are modified
+  // Auto-sync payments whenever bookings, orders, or payments are modified
   useEffect(() => {
     setPayments(prev => {
       const synthesized = synthesizePayments(prev, bookings, orders);
-      if (synthesized.length !== prev.length) {
+      const changed =
+        synthesized.length !== prev.length ||
+        synthesized.some((p, idx) => p.status !== prev[idx]?.status || p.payment_status !== prev[idx]?.payment_status);
+      if (changed) {
         try {
           localStorage.setItem('ap_payments', JSON.stringify(synthesized));
         } catch (e) {}
@@ -858,7 +914,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
       return prev;
     });
-  }, [bookings, orders]);
+  }, [bookings, orders, payments]);
 
   // ── Staff Master, Attendance, Leave & Shifts State ──
   const [staffAttendance, setStaffAttendance] = useState<StaffAttendanceRecord[]>(() => {
@@ -1135,7 +1191,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     let freshList: Activity[] = [];
     if (isSupabaseConfigured && supabase) {
       try {
-        const { data: dbActivities, error } = await supabase.from('activities').select('*');
+        queryCache.invalidateTable('activities');
+        const { data: dbActivities, error } = await safeSelect<Activity>('activities', {
+          cacheKey: 'activities:all',
+          ttlMs: CACHE_TTL.CATALOG
+        });
         if (!error && dbActivities && dbActivities.length > 0) {
           const cleanActs = (dbActivities as Activity[]).filter(a => a.id !== 'act-gaming-pc' && !a.id?.toLowerCase().includes('gaming') && !(a.type as string)?.toLowerCase().includes('gaming') && !a.name?.toLowerCase().includes('gaming'));
           setActivities(prev => {
@@ -1184,6 +1244,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const loadDataFromSupabase = async () => {
       try {
+        const rollingStartDate = getDateDaysAgo(30);
         const [
           { data: dbActivities },
           { data: dbVendors },
@@ -1196,16 +1257,16 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           { data: dbPayments },
           { data: dbUsers }
         ] = await Promise.all([
-          supabase.from('activities').select('*'),
-          supabase.from('food_vendors').select('*'),
-          supabase.from('menu_items').select('*'),
-          supabase.from('inventory').select('*'),
-          supabase.from('bookings').select('*'),
-          supabase.from('tickets').select('*'),
-          supabase.from('food_orders').select('*'),
-          supabase.from('notifications').select('*'),
-          supabase.from('payments').select('*'),
-          supabase.from('users').select('*')
+          safeSelect('activities', { cacheKey: 'activities:all', ttlMs: CACHE_TTL.CATALOG }),
+          safeSelect('food_vendors', { cacheKey: 'food_vendors:all', ttlMs: CACHE_TTL.CATALOG }),
+          safeSelect('menu_items', { cacheKey: 'menu_items:all', ttlMs: CACHE_TTL.CATALOG }),
+          safeSelect('inventory', { cacheKey: 'inventory:all', ttlMs: CACHE_TTL.CATALOG }),
+          safeSelect('bookings', { cacheKey: `bookings:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'bookingDate', ascending: false }, limit: 500 }),
+          safeSelect('tickets', { cacheKey: `tickets:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'date', ascending: false }, limit: 500 }),
+          safeSelect('food_orders', { cacheKey: `food_orders:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'createdAt', startDate: rollingStartDate, orderBy: { column: 'createdAt', ascending: false }, limit: 500 }),
+          safeSelect('notifications', { cacheKey: 'notifications:recent', ttlMs: CACHE_TTL.TRANSACTIONAL, orderBy: { column: 'sentAt', ascending: false }, limit: 100 }),
+          safeSelect('payments', { cacheKey: `payments:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'timestamp', startDate: rollingStartDate, orderBy: { column: 'timestamp', ascending: false }, limit: 500 }),
+          safeSelect('users', { cacheKey: 'users:all', ttlMs: CACHE_TTL.CATALOG })
         ]);
 
         if (dbActivities && dbActivities.length > 0) {
@@ -1291,14 +1352,18 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       }
     };
 
-    // Purge legacy gaming items from Supabase, local Dexie & localStorage immediately
+    // Purge legacy gaming items once per browser (avoids firing DELETEs on every page load)
     try {
-      if (isSupabaseConfigured && supabase) {
-        Promise.resolve(supabase.from('activities').delete().or('id.eq.act-gaming-pc,id.ilike.%gaming%,name.ilike.%gaming%,name.ilike.%arena%')).catch(() => {});
-        Promise.resolve(supabase.from('users').delete().or('id.eq.usr-gam,role.eq.gaming_staff,email.ilike.%gaming%')).catch(() => {});
+      const alreadyPurged = localStorage.getItem('deuce_legacy_purged_v1');
+      if (!alreadyPurged) {
+        if (isSupabaseConfigured && supabase) {
+          Promise.resolve(supabase.from('activities').delete().or('id.eq.act-gaming-pc,id.ilike.%gaming%,name.ilike.%gaming%,name.ilike.%arena%')).catch(() => {});
+          Promise.resolve(supabase.from('users').delete().or('id.eq.usr-gam,role.eq.gaming_staff,email.ilike.%gaming%')).catch(() => {});
+        }
+        db.activities.delete('act-gaming-pc').catch(() => {});
+        db.users.delete('usr-gam').catch(() => {});
+        localStorage.setItem('deuce_legacy_purged_v1', '1');
       }
-      db.activities.delete('act-gaming-pc').catch(() => {});
-      db.users.delete('usr-gam').catch(() => {});
       const storedAct = localStorage.getItem('ap_activities');
       if (storedAct) {
         const parsed = JSON.parse(storedAct);
@@ -1320,12 +1385,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     loadDataFromSupabase();
     requestPersistentStorage();
     salesSummaryEngine.calculateDailySummary().then(() => salesSummaryEngine.syncDailySummaryToSupabase());
-  }, []);
-
-  // Fetch backend persisted domain stores on startup (only if Supabase is NOT configured)
-  // Immediate startup sync to ensure fresh authoritative data from central database on load
-  useEffect(() => {
-    pullUnifiedSync();
   }, []);
 
   // Save states to local storage cache for offline operation
@@ -1367,37 +1426,52 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // -----------------------------------------------------------------
   // UNIFIED MULTI-TERMINAL & OFFLINE-TO-ONLINE DATA SYNCHRONIZATION
   // -----------------------------------------------------------------
-  const pullUnifiedSync = async () => {
+  const pullUnifiedSync = async (force = false) => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (isPullingRef.current) return;
 
-    // Track which tables were populated from Supabase (authoritative source).
-    // Express backend data will NOT overwrite these tables to prevent stale data wins.
-    const sbPopulated = new Set<string>();
+    const now = Date.now();
+    if (!force && now - lastPullAtRef.current < 30_000) {
+      return;
+    }
 
-    // 1. If Supabase is configured, pull latest authoritative records from Supabase
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const [
-          { data: sbBookings },
-          { data: sbTickets },
-          { data: sbPayments },
-          { data: sbOrders },
-          { data: sbUsers },
-          { data: sbActivities },
-          { data: sbMenuItems },
-          { data: sbVendors },
-          { data: sbInventory }
-        ] = await Promise.all([
-          supabase.from('bookings').select('*'),
-          supabase.from('tickets').select('*'),
-          supabase.from('payments').select('*'),
-          supabase.from('food_orders').select('*'),
-          supabase.from('users').select('*'),
-          supabase.from('activities').select('*'),
-          supabase.from('menu_items').select('*'),
-          supabase.from('food_vendors').select('*'),
-          supabase.from('inventory').select('*')
-        ]);
+    isPullingRef.current = true;
+    lastPullAtRef.current = now;
+
+    try {
+      // Track which tables were populated from Supabase (authoritative source).
+      // Express backend data will NOT overwrite these tables to prevent stale data wins.
+      const sbPopulated = new Set<string>();
+
+      // 1. If Supabase is configured, pull latest authoritative records using explicit columns,
+      //    TTL cache, and a rolling 30-day window for transactional tables.
+      if (isSupabaseConfigured && supabase) {
+        try {
+          if (force) {
+            queryCache.clearAll();
+          }
+          const rollingStartDate = getDateDaysAgo(30);
+          const [
+            { data: sbBookings },
+            { data: sbTickets },
+            { data: sbPayments },
+            { data: sbOrders },
+            { data: sbUsers },
+            { data: sbActivities },
+            { data: sbMenuItems },
+            { data: sbVendors },
+            { data: sbInventory }
+          ] = await Promise.all([
+            safeSelect('bookings', { cacheKey: `bookings:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'bookingDate', ascending: false }, limit: 500 }),
+            safeSelect('tickets', { cacheKey: `tickets:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'date', ascending: false }, limit: 500 }),
+            safeSelect('payments', { cacheKey: `payments:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'timestamp', startDate: rollingStartDate, orderBy: { column: 'timestamp', ascending: false }, limit: 500 }),
+            safeSelect('food_orders', { cacheKey: `food_orders:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'createdAt', startDate: rollingStartDate, orderBy: { column: 'createdAt', ascending: false }, limit: 500 }),
+            safeSelect('users', { cacheKey: 'users:all', ttlMs: CACHE_TTL.CATALOG }),
+            safeSelect('activities', { cacheKey: 'activities:all', ttlMs: CACHE_TTL.CATALOG }),
+            safeSelect('menu_items', { cacheKey: 'menu_items:all', ttlMs: CACHE_TTL.CATALOG }),
+            safeSelect('food_vendors', { cacheKey: 'food_vendors:all', ttlMs: CACHE_TTL.CATALOG }),
+            safeSelect('inventory', { cacheKey: 'inventory:all', ttlMs: CACHE_TTL.CATALOG })
+          ]);
 
         if (Array.isArray(sbBookings) && sbBookings.length > 0) {
           sbPopulated.add('bookings');
@@ -1704,38 +1778,83 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           });
         }
       }
-    } catch (err) {
-      // Network or local endpoint unavailable
+      } catch (err) {
+        // Network or local endpoint unavailable
+      }
+    } finally {
+      isPullingRef.current = false;
     }
   };
 
   const retrySync = async () => {
-    console.log('[AppContext] Manual sync requested by administrator');
-    const res = await syncEngine.triggerSync();
-    await pullUnifiedSync();
+    devLog('[AppContext] Manual sync requested by administrator');
+    const res = await syncEngine.triggerSync(true);
+    await pullUnifiedSync(true);
+    await abstractSalesEngine.syncChangedAbstracts(true);
     return res;
   };
 
-  // Periodic multi-terminal synchronization: pulls latest cloud/offline synced data with protection
+  const fetchPaginatedTransactions = async (opts: {
+    page: number;
+    pageSize: number;
+    startDate?: string;
+    endDate?: string;
+    method?: string;
+    searchTerm?: string;
+  }) => {
+    return fetchPaginatedTable<Payment>('payments', {
+      page: opts.page,
+      pageSize: opts.pageSize,
+      startDate: opts.startDate,
+      endDate: opts.endDate,
+      dateColumn: 'timestamp',
+      eqFilters: opts.method && opts.method !== 'all' ? { method: opts.method } : undefined,
+      searchColumn: opts.searchTerm ? 'customerName' : undefined,
+      searchTerm: opts.searchTerm,
+      orderBy: { column: 'timestamp', ascending: false }
+    });
+  };
+
+  const fetchPaginatedTickets = async (opts: {
+    page: number;
+    pageSize: number;
+    startDate?: string;
+    endDate?: string;
+    status?: string;
+    searchTerm?: string;
+  }) => {
+    return fetchPaginatedTable<Ticket>('tickets', {
+      page: opts.page,
+      pageSize: opts.pageSize,
+      startDate: opts.startDate,
+      endDate: opts.endDate,
+      dateColumn: 'date',
+      eqFilters: opts.status && opts.status !== 'all' ? { status: opts.status } : undefined,
+      searchColumn: opts.searchTerm ? 'customerName' : undefined,
+      searchTerm: opts.searchTerm,
+      orderBy: { column: 'date', ascending: false }
+    });
+  };
+
+  const triggerDailyClosingSync = async () => {
+    return abstractSalesEngine.syncOnDailyClosing();
+  };
+
+  // Fallback reconciliation only when Realtime is disconnected (replaces 3.5s aggressive polling)
   useEffect(() => {
-    // Initial pull
-    pullUnifiedSync();
+    // Pull from local Express backend on startup (Supabase initial load already handled in loadDataFromSupabase)
+    if (!isSupabaseConfigured) {
+      pullUnifiedSync(true);
+    }
 
-    // Auto-sync polling every 3.5s for real-time multi-terminal sync
-    const timerId = setInterval(pullUnifiedSync, 3500);
-
-    const handleFocusSync = () => {
-      pullUnifiedSync();
-      syncEngine.triggerSync();
-    };
-
-    window.addEventListener('focus', handleFocusSync);
-    window.addEventListener('online', handleFocusSync);
+    const fallbackIntervalId = setInterval(() => {
+      if (!syncEngine.isRealtimeConnected()) {
+        pullUnifiedSync(false);
+      }
+    }, 300_000); // 5 minutes fallback only if Realtime is offline
 
     return () => {
-      clearInterval(timerId);
-      window.removeEventListener('focus', handleFocusSync);
-      window.removeEventListener('online', handleFocusSync);
+      clearInterval(fallbackIntervalId);
     };
   }, []);
 
@@ -3351,7 +3470,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         timestamp: now,
         payment_status: 'PAID',
         paid_at: now,
-        updated_at: now
+        updated_at: now,
+        updatedAt: now
       };
       setPayments(prev => prev.map(p => p.id === payment.id ? updatedPayment : p));
       writeToLocalAndSync('payments', 'update', updatedPayment);
@@ -3466,15 +3586,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       });
     }
 
-    // Update existing payment record or insert a new one (using functional state updater to avoid closure staleness)
+    // Update existing payment record or insert a new one synchronously so writeToLocalAndSync always receives it
     const methodVal = params.method === 'razorpay' ? 'razorpay' : params.method;
+    const existingPayment = payments.find(p => p.bookingId === params.bookingId);
 
-    let finalPaymentRecord: Payment | null = null;
-
-    setPayments(prev => {
-      const existingPayment = prev.find(p => p.bookingId === params.bookingId);
-      if (existingPayment) {
-        const updatedPayment: Payment = {
+    const finalPaymentRecord: Payment = existingPayment
+      ? {
           ...existingPayment,
           method: methodVal,
           status: finalStatus === 'paid' ? 'paid' : (finalStatus as any),
@@ -3486,7 +3603,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           confirmedAt: now,
           razorpayOrderId: params.razorpayOrderId || existingPayment.razorpayOrderId,
           razorpayPaymentId: params.razorpayPaymentId || existingPayment.razorpayPaymentId,
-          
+
           // DEUCE specific fields
           payment_method: params.method.toUpperCase(),
           payment_status: finalStatus.toUpperCase(),
@@ -3497,6 +3614,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           pos_transaction_id: params.posTransactionId || existingPayment.pos_transaction_id,
           terminal_id: params.terminalId || existingPayment.terminal_id,
           updated_at: now,
+          updatedAt: now,
           paid_at: finalStatus === 'paid' ? now : undefined,
           failure_reason: params.failureReason,
           ticketId: `tkt-${params.bookingId}`,
@@ -3504,13 +3622,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           customerPhone: booking.customerPhone,
           activityName: booking.activityName,
           counterId: (params.staffId || params.terminalId || params.posTransactionId || params.method === 'cash') ? 'counter_1' : 'online'
-        };
-        finalPaymentRecord = updatedPayment;
-        // Keep the updated payment, and filter out any duplicate pending payments for the same bookingId
-        const filteredOther = prev.filter(p => p.bookingId !== params.bookingId);
-        return [updatedPayment, ...filteredOther];
-      } else {
-        const newPayment: Payment = {
+        }
+      : {
           id: `pay-${Date.now()}`,
           bookingId: params.bookingId,
           amount: booking.totalAmount,
@@ -3525,7 +3638,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           confirmedAt: now,
           razorpayOrderId: params.razorpayOrderId,
           razorpayPaymentId: params.razorpayPaymentId,
-          
+
           // DEUCE specific fields
           invoice_id: `INV-B-${params.bookingId}`,
           customer_id: booking.customerEmail,
@@ -3540,6 +3653,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           terminal_id: params.terminalId,
           created_at: now,
           updated_at: now,
+          updatedAt: now,
           paid_at: finalStatus === 'paid' ? now : undefined,
           failure_reason: params.failureReason,
           ticketId: `tkt-${params.bookingId}`,
@@ -3548,16 +3662,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           activityName: booking.activityName,
           counterId: (params.staffId || params.terminalId || params.posTransactionId || params.method === 'cash') ? 'counter_1' : 'online'
         };
-        finalPaymentRecord = newPayment;
-        // Strip out any stale pending payments for the same bookingId if present
-        const filteredOther = prev.filter(p => p.bookingId !== params.bookingId);
-        return [newPayment, ...filteredOther];
-      }
+
+    setPayments(prev => {
+      const filteredOther = prev.filter(p => p.bookingId !== params.bookingId);
+      return [finalPaymentRecord, ...filteredOther];
     });
 
-    if (finalPaymentRecord) {
-      writeToLocalAndSync('payments', 'update', finalPaymentRecord);
-    }
+    writeToLocalAndSync('payments', existingPayment ? 'update' : 'insert', finalPaymentRecord);
 
     writeToLocalAndSync('bookings', 'update', updatedBooking);
 
@@ -3582,29 +3693,41 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     refundMethod: 'cash' | 'upi' | 'card' | 'original';
     staffName?: string;
   }) => {
-    const booking = bookings.find(b => b.id === params.bookingId);
-    if (!booking) return { success: false, message: 'Booking not found.' };
+    const matchedTicket = params.ticketId ? tickets.find(t => t.id === params.ticketId) : undefined;
+    const resolvedBookingId = params.bookingId || matchedTicket?.bookingId || '';
+    const booking = bookings.find(b => b.id === resolvedBookingId || (matchedTicket && b.id === matchedTicket.bookingId));
+    const existingPayment = payments.find(
+      p => p.bookingId === resolvedBookingId || p.id === resolvedBookingId || p.orderId === resolvedBookingId
+    );
+
+    if (!booking && !existingPayment) {
+      return { success: false, message: 'Booking not found.' };
+    }
 
     const now = new Date().toISOString();
-    const refundAmt = params.refundAmount != null ? params.refundAmount : booking.totalAmount;
+    const fallbackAmount = booking?.totalAmount ?? existingPayment?.amount ?? 0;
+    const refundAmt = params.refundAmount != null ? params.refundAmount : fallbackAmount;
+    const targetBookingId = booking?.id || resolvedBookingId;
 
-    // 1. Update Booking
-    const updatedBooking: Booking = {
-      ...booking,
-      paymentStatus: 'refunded',
-      status: 'cancelled',
-      cancellationReason: params.reason,
-      refundAmount: refundAmt,
-      refundMethod: params.refundMethod,
-      refundedAt: now,
-      refundedBy: params.staffName || currentUser?.name || 'Staff Counter'
-    };
-    setBookings(prev => prev.map(b => b.id === params.bookingId ? updatedBooking : b));
-    writeToLocalAndSync('bookings', 'update', updatedBooking);
+    // 1. Update Booking (if present)
+    if (booking) {
+      const updatedBooking: Booking = {
+        ...booking,
+        paymentStatus: 'refunded',
+        status: 'cancelled',
+        cancellationReason: params.reason,
+        refundAmount: refundAmt,
+        refundMethod: params.refundMethod,
+        refundedAt: now,
+        refundedBy: params.staffName || currentUser?.name || 'Staff Counter'
+      };
+      setBookings(prev => prev.map(b => b.id === booking.id ? updatedBooking : b));
+      writeToLocalAndSync('bookings', 'update', updatedBooking);
+    }
 
     // 2. Update Ticket
     setTickets(prev => prev.map(t => {
-      if (t.bookingId === params.bookingId || (params.ticketId && t.id === params.ticketId)) {
+      if (t.bookingId === targetBookingId || (params.ticketId && t.id === params.ticketId)) {
         const updatedTicket: Ticket = {
           ...t,
           status: 'refunded',
@@ -3620,32 +3743,34 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     }));
 
     // 3. Update Payment record
-    const existingPayment = payments.find(p => p.bookingId === params.bookingId);
     if (existingPayment) {
       const updatedPayment: Payment = {
         ...existingPayment,
         status: 'refunded',
         payment_status: 'REFUNDED',
-        updated_at: now
+        updated_at: now,
+        updatedAt: now
       };
       setPayments(prev => prev.map(p => p.id === existingPayment.id ? updatedPayment : p));
       writeToLocalAndSync('payments', 'update', updatedPayment);
     }
 
-    sendMockNotification(
-      booking.customerEmail,
-      '🛑 Booking Cancelled & Refunded – Deuce Adventure Park',
-      `Hi ${booking.customerName}, your booking #${booking.id} (${booking.activityName}) has been cancelled. Refund of ₹${refundAmt} was processed via ${params.refundMethod.toUpperCase()}.`,
-      'email'
-    );
+    if (booking) {
+      sendMockNotification(
+        booking.customerEmail,
+        '🛑 Booking Cancelled & Refunded – Deuce Adventure Park',
+        `Hi ${booking.customerName}, your booking #${booking.id} (${booking.activityName}) has been cancelled. Refund of ₹${refundAmt} was processed via ${params.refundMethod.toUpperCase()}.`,
+        'email'
+      );
+    }
 
     return {
       success: true,
       message: `Successfully cancelled & refunded ₹${refundAmt} to ${params.refundMethod.toUpperCase()}`,
       refundReceipt: {
-        bookingId: booking.id,
-        ticketId: params.ticketId || `tkt-${booking.id}`,
-        customerName: booking.customerName,
+        bookingId: targetBookingId,
+        ticketId: params.ticketId || `tkt-${targetBookingId}`,
+        customerName: booking?.customerName || existingPayment?.customerName || 'Walk-in Guest',
         refundAmount: refundAmt,
         refundMethod: params.refundMethod,
         reason: params.reason,
@@ -4952,7 +5077,12 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
       // Go Karting Exports
       karts, sessions, lapRecords, waivers,
-      updateKartStatus, createGoKartingSession, updateSessionStatus, recordLapTime, submitWaiver
+      updateKartStatus, createGoKartingSession, updateSessionStatus, recordLapTime, submitWaiver,
+
+      // Paginated Cloud/Local Query Helpers & Daily Closing Sync
+      fetchPaginatedTransactions,
+      fetchPaginatedTickets,
+      triggerDailyClosingSync
     }}>
       {children}
     </AppContext.Provider>

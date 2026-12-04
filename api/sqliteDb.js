@@ -215,6 +215,28 @@ export function initSqliteDb() {
     );
   `);
 
+  // 7. Activity-Wise Daily Abstract Sales Summaries (Permanent Local Retention)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_activity_sales_summary (
+      id TEXT PRIMARY KEY,
+      business_date TEXT NOT NULL,
+      activity_id TEXT NOT NULL,
+      activity_name TEXT NOT NULL,
+      sales_count INTEGER NOT NULL DEFAULT 0,
+      total_net_sales REAL NOT NULL DEFAULT 0,
+      last_synced_at TEXT,
+      UNIQUE(business_date, activity_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_activity_abstract_date ON daily_activity_sales_summary(business_date);
+  `);
+
+  // Schedule automatic daily backup check (once every 24h)
+  if (!globalThis.__deuceDailyBackupTimer) {
+    globalThis.__deuceDailyBackupTimer = setInterval(() => {
+      createStartupBackup();
+    }, 24 * 60 * 60 * 1000);
+  }
+
   console.log(`[SQLite] Local database initialized at: ${activeDbPath}`);
   return db;
 }
@@ -569,4 +591,62 @@ export function sqliteGetStats() {
     summaryCount,
     pendingSync
   };
+}
+
+/**
+ * Batch upsert activity-wise daily abstract sales summaries in SQLite
+ */
+export function sqliteUpsertActivityAbstracts(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const d = initSqliteDb();
+  const stmt = d.prepare(`
+    INSERT INTO daily_activity_sales_summary (
+      id, business_date, activity_id, activity_name, sales_count, total_net_sales, last_synced_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(business_date, activity_id) DO UPDATE SET
+      activity_name = excluded.activity_name,
+      sales_count = excluded.sales_count,
+      total_net_sales = excluded.total_net_sales,
+      last_synced_at = excluded.last_synced_at
+  `);
+
+  let count = 0;
+  for (const r of rows) {
+    if (!r || !r.business_date || !r.activity_id) continue;
+    const id = r.id || `${r.business_date}_${r.activity_id}`;
+    stmt.run(
+      id,
+      r.business_date,
+      r.activity_id,
+      r.activity_name || 'Activity',
+      Number(r.sales_count) || 0,
+      Number(r.total_net_sales) || 0,
+      r.last_synced_at || new Date().toISOString()
+    );
+    count++;
+  }
+  return count;
+}
+
+/**
+ * Query activity-wise daily abstract sales summaries from SQLite (supports unrestricted local dates)
+ */
+export function sqliteGetActivityAbstracts(startDate, endDate) {
+  const d = initSqliteDb();
+  let query = `
+    SELECT id, business_date, activity_id, activity_name, sales_count, total_net_sales, last_synced_at
+    FROM daily_activity_sales_summary
+    WHERE 1=1
+  `;
+  const params = [];
+  if (startDate) {
+    query += ' AND business_date >= ?';
+    params.push(startDate);
+  }
+  if (endDate) {
+    query += ' AND business_date <= ?';
+    params.push(endDate);
+  }
+  query += ' ORDER BY business_date DESC, total_net_sales DESC';
+  return d.prepare(query).all(...params);
 }

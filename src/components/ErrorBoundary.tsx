@@ -11,6 +11,11 @@ interface State {
 }
 
 export class ErrorBoundary extends Component<Props, State> {
+  declare props: Props;
+  declare setState: (state: Partial<State>) => void;
+  constructor(props: Props) {
+    super(props);
+  }
   public state: State = {
     hasError: false,
     error: null,

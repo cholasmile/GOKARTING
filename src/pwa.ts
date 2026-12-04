@@ -1,11 +1,12 @@
 import { registerSW } from 'virtual:pwa-register';
+import { devLog } from './lib/supabaseQueryHelper';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   try {
     registerSW({
       immediate: true,
       onOfflineReady() {
-        console.log('[PWA] App ready for offline use');
+        devLog('[PWA] App ready for offline use');
       }
     });
   } catch (e) {

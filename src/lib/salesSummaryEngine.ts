@@ -2,15 +2,19 @@ import { db } from '../db/db';
 import { supabase, isSupabaseConfigured } from './supabase';
 import { getComputerId } from './deviceSetup';
 import { DailySalesSummary, Ticket, Payment, Booking } from '../types';
+import { devLog, queryCache, CACHE_TTL, TABLE_SELECT_COLUMNS } from './supabaseQueryHelper';
 
 export type SummarySyncStatus = 'idle' | 'syncing' | 'synced' | 'pending' | 'error';
+
+const MAX_SUMMARY_RETRIES = 5;
 
 class SalesSummaryEngine {
   private syncStatus: SummarySyncStatus = 'idle';
   private lastSyncedAt: string = '';
   private debounceTimer: any = null;
   private listeners: ((status: SummarySyncStatus, pendingCount: number, lastSyncTime: string) => void)[] = [];
-  private cachedSummariesMap: Map<string, DailySalesSummary[]> = new Map();
+  private cachedSummariesMap: Map<string, { data: DailySalesSummary[]; expiresAt: number }> = new Map();
+  private summaryRetryCounts: Map<string, number> = new Map();
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -20,16 +24,17 @@ class SalesSummaryEngine {
 
       // Re-trigger sync when coming back online
       window.addEventListener('online', () => {
-        console.log('[SalesSummaryEngine] Back online. Flushing all pending daily sales summaries...');
+        devLog('[SalesSummaryEngine] Back online. Flushing all pending daily sales summaries...');
+        this.summaryRetryCounts.clear();
         this.syncAllPendingSummaries();
       });
 
-      // Periodic check every 60 seconds
+      // Periodic check every 120 seconds (capped by MAX_SUMMARY_RETRIES)
       setInterval(() => {
         if (typeof navigator !== 'undefined' && navigator.onLine) {
           this.checkAndAutoSync();
         }
-      }, 60000);
+      }, 120000);
     }
   }
 
@@ -346,6 +351,7 @@ class SalesSummaryEngine {
 
       if (error) {
         console.error('[SalesSummaryEngine] Supabase upsert failed:', error.message);
+        this.summaryRetryCounts.set(summary.id, (this.summaryRetryCounts.get(summary.id) || 0) + 1);
         await db.dailySalesSummaries.update(summary.id, {
           sync_status: 'failed',
           error_message: error.message
@@ -354,7 +360,10 @@ class SalesSummaryEngine {
         return { success: false, summary, error: error.message };
       }
 
-      // Mark local record as synced
+      // Mark local record as synced & invalidate summary caches
+      this.summaryRetryCounts.delete(summary.id);
+      this.cachedSummariesMap.clear();
+      queryCache.invalidateTable('daily_sales_summary');
       summary.sync_status = 'synced';
       summary.last_synced_at = nowIso;
       await db.dailySalesSummaries.put(summary);
@@ -364,11 +373,12 @@ class SalesSummaryEngine {
         localStorage.setItem('deuce_last_summary_sync', nowIso);
       } catch (e) {}
 
-      console.log(`[SalesSummaryEngine] Successfully synchronized summary for ${businessDate} (${computerId})`);
+      devLog(`[SalesSummaryEngine] Successfully synchronized summary for ${businessDate} (${computerId})`);
       this.broadcastStatus('synced');
       return { success: true, summary };
     } catch (err: any) {
       console.error('[SalesSummaryEngine] Unexpected sync exception:', err);
+      this.summaryRetryCounts.set(summary.id, (this.summaryRetryCounts.get(summary.id) || 0) + 1);
       await db.dailySalesSummaries.update(summary.id, {
         sync_status: 'failed',
         error_message: err?.message || String(err)
@@ -381,7 +391,7 @@ class SalesSummaryEngine {
   /**
    * Flushes all pending or failed summaries across any business dates.
    */
-  public async syncAllPendingSummaries(): Promise<number> {
+  public async syncAllPendingSummaries(force = false): Promise<number> {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
     if (!isSupabaseConfigured || !supabase) return 0;
 
@@ -393,6 +403,9 @@ class SalesSummaryEngine {
 
       let syncedCount = 0;
       for (const item of pendingSummaries) {
+        if (!force && (this.summaryRetryCounts.get(item.id) || 0) >= MAX_SUMMARY_RETRIES) {
+          continue;
+        }
         const res = await this.syncDailySummaryToSupabase(item.business_date);
         if (res.success) syncedCount++;
       }
@@ -409,34 +422,43 @@ class SalesSummaryEngine {
 
   private async checkAndAutoSync() {
     try {
-      const pendingCount = await db.dailySalesSummaries
+      const pendingSummaries = await db.dailySalesSummaries
         .where('sync_status')
         .anyOf(['pending', 'failed'])
-        .count();
+        .toArray();
 
-      if (pendingCount > 0) {
-        await this.syncAllPendingSummaries();
+      const eligible = pendingSummaries.filter(
+        item => (this.summaryRetryCounts.get(item.id) || 0) < MAX_SUMMARY_RETRIES
+      );
+
+      if (eligible.length > 0) {
+        await this.syncAllPendingSummaries(false);
       }
     } catch (e) {}
   }
 
   /**
    * Fetches consolidated daily sales summaries from Supabase for a date range.
-   * Minimal egress: only selects from daily_sales_summary between startDate and endDate.
-   * Also merges current computer's live local summary for today so data is instant.
+   * Uses explicit column projection and a 60s cache to minimize egress.
    */
   public async fetchConsolidatedSummaries(
     startDate: string,
     endDate: string,
     computerIdFilter?: string
   ): Promise<DailySalesSummary[]> {
+    const cacheKey = `${startDate}:${endDate}:${computerIdFilter || 'all'}`;
+    const cached = this.cachedSummariesMap.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.data;
+    }
+
     let cloudSummaries: DailySalesSummary[] = [];
 
     if (isSupabaseConfigured && supabase) {
       try {
         let query = supabase
           .from('daily_sales_summary')
-          .select('*')
+          .select(TABLE_SELECT_COLUMNS.daily_sales_summary)
           .gte('business_date', startDate)
           .lte('business_date', endDate);
 
@@ -446,7 +468,7 @@ class SalesSummaryEngine {
 
         const { data, error } = await query.order('business_date', { ascending: false });
         if (!error && data) {
-          cloudSummaries = data as DailySalesSummary[];
+          cloudSummaries = data as unknown as DailySalesSummary[];
         }
       } catch (err) {
         console.warn('[SalesSummaryEngine] Error fetching summaries from Supabase:', err);
@@ -483,9 +505,16 @@ class SalesSummaryEngine {
     }
 
     // Sort descending by business_date
-    return Array.from(combinedMap.values()).sort((a, b) => {
+    const result = Array.from(combinedMap.values()).sort((a, b) => {
       return b.business_date.localeCompare(a.business_date);
     });
+
+    this.cachedSummariesMap.set(cacheKey, {
+      data: result,
+      expiresAt: Date.now() + CACHE_TTL.SUMMARY
+    });
+
+    return result;
   }
 
   /**

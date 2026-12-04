@@ -38,6 +38,9 @@ export const ComboPackSalesCounter: React.FC = () => {
   const [guestPhone, setGuestPhone] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'upi' | 'card'>('cash');
   const [amountReceived, setAmountReceived] = useState('');
+  const [discountType, setDiscountType] = useState<'none' | 'custom_pct' | 'cash'>('none');
+  const [customDiscountPct, setCustomDiscountPct] = useState<number>(0);
+  const [customCashDiscount, setCustomCashDiscount] = useState<number>(0);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -73,10 +76,28 @@ export const ComboPackSalesCounter: React.FC = () => {
     setQuantities(prev => ({ ...prev, [packId]: updated }));
   };
 
+  const comboSubtotal = checkoutPack ? checkoutPack.comboPrice * checkoutQuantity : 0;
+  const activeDiscountPct =
+    discountType === 'custom_pct'
+      ? Math.min(100, Math.max(0, customDiscountPct || 0))
+      : discountType === 'cash' && comboSubtotal > 0
+      ? Math.round((Math.min(comboSubtotal, Math.max(0, customCashDiscount || 0)) / comboSubtotal) * 100)
+      : 0;
+  const extraDiscountAmount =
+    discountType === 'custom_pct'
+      ? Math.round((comboSubtotal * activeDiscountPct) / 100)
+      : discountType === 'cash'
+      ? Math.min(comboSubtotal, Math.max(0, customCashDiscount || 0))
+      : 0;
+  const finalTotalAmount = Math.max(0, comboSubtotal - extraDiscountAmount);
+
   const openCheckout = (pack: ComboPack) => {
     setCheckoutPack(pack);
     const qty = getPackQuantity(pack.id);
     setCheckoutQuantity(qty);
+    setDiscountType('none');
+    setCustomDiscountPct(0);
+    setCustomCashDiscount(0);
     setAmountReceived(String(pack.comboPrice * qty));
     setGuestName('');
     setGuestPhone('');
@@ -100,7 +121,7 @@ export const ComboPackSalesCounter: React.FC = () => {
       return;
     }
 
-    const totalAmount = checkoutPack.comboPrice * checkoutQuantity;
+    const totalAmount = finalTotalAmount;
     const receivedNum = Number(amountReceived) || 0;
 
     if (paymentMethod === 'cash' && receivedNum < totalAmount) {
@@ -120,6 +141,9 @@ export const ComboPackSalesCounter: React.FC = () => {
       .map(item => `${item.activityName} (${item.unitOrDuration})`)
       .join(' + ');
 
+    const baseComboSavings = Math.max(0, (checkoutPack.originalPrice - checkoutPack.comboPrice) * checkoutQuantity);
+    const totalDiscountAmount = baseComboSavings + extraDiscountAmount;
+
     // 1. Create booking with Combo properties
     const bookingResult = createBooking({
       customerName: guestName.trim(),
@@ -133,8 +157,8 @@ export const ComboPackSalesCounter: React.FC = () => {
       details: `[COMBO] ${checkoutPack.name} | ${detailsSummary}`,
       quantity: checkoutQuantity,
       totalAmount,
-      discountType: 'combo_special',
-      discountAmount: Math.max(0, (checkoutPack.originalPrice - checkoutPack.comboPrice) * checkoutQuantity),
+      discountType: discountType === 'none' ? 'combo_special' : discountType === 'custom_pct' ? 'custom' : 'cash',
+      discountAmount: totalDiscountAmount,
       originalAmount: checkoutPack.originalPrice * checkoutQuantity,
       paymentMethod,
       isComboPack: true,
@@ -187,7 +211,7 @@ export const ComboPackSalesCounter: React.FC = () => {
           value: `${i.quantity * checkoutQuantity} Entitlement${(i.quantity * checkoutQuantity) > 1 ? 's' : ''}`
         })),
         subtotalAmount: checkoutPack.originalPrice * checkoutQuantity,
-        discountAmount: Math.max(0, (checkoutPack.originalPrice - checkoutPack.comboPrice) * checkoutQuantity),
+        discountAmount: totalDiscountAmount,
         totalAmount,
         paymentStatus: 'paid',
         quantity: checkoutQuantity,
@@ -432,7 +456,14 @@ export const ComboPackSalesCounter: React.FC = () => {
                       onClick={() => {
                         const newQ = Math.max(1, checkoutQuantity - 1);
                         setCheckoutQuantity(newQ);
-                        setAmountReceived(String(checkoutPack.comboPrice * newQ));
+                        const newSub = checkoutPack.comboPrice * newQ;
+                        const newDisc =
+                          discountType === 'custom_pct'
+                            ? Math.round((newSub * activeDiscountPct) / 100)
+                            : discountType === 'cash'
+                            ? Math.min(newSub, Math.max(0, customCashDiscount || 0))
+                            : 0;
+                        setAmountReceived(String(Math.max(0, newSub - newDisc)));
                       }}
                       className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-white font-bold cursor-pointer text-xs"
                     >
@@ -445,7 +476,14 @@ export const ComboPackSalesCounter: React.FC = () => {
                       onClick={() => {
                         const newQ = Math.min(20, checkoutQuantity + 1);
                         setCheckoutQuantity(newQ);
-                        setAmountReceived(String(checkoutPack.comboPrice * newQ));
+                        const newSub = checkoutPack.comboPrice * newQ;
+                        const newDisc =
+                          discountType === 'custom_pct'
+                            ? Math.round((newSub * activeDiscountPct) / 100)
+                            : discountType === 'cash'
+                            ? Math.min(newSub, Math.max(0, customCashDiscount || 0))
+                            : 0;
+                        setAmountReceived(String(Math.max(0, newSub - newDisc)));
                       }}
                       className="w-6 h-6 flex items-center justify-center rounded hover:bg-white/10 text-white font-bold cursor-pointer text-xs"
                     >
@@ -461,16 +499,150 @@ export const ComboPackSalesCounter: React.FC = () => {
                   </span>
                 </div>
 
+                {/* Custom Percentage & Cash Discount */}
+                <div className="pt-2.5 border-t border-[#1C1C1C] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#94A3B8]">Counter Discount</span>
+                    {extraDiscountAmount > 0 && (
+                      <span className="text-[11px] font-mono font-bold text-emerald-400">
+                        -₹{extraDiscountAmount.toLocaleString('en-IN')} ({activeDiscountPct}% off)
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDiscountType('none');
+                        setCustomDiscountPct(0);
+                        setCustomCashDiscount(0);
+                        setAmountReceived(String(comboSubtotal));
+                      }}
+                      className={`py-1.5 px-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                        discountType === 'none'
+                          ? 'border-[#14F1D9] bg-teal-500/15 text-[#14F1D9]'
+                          : 'border-[#1C1C1C] bg-black/50 text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      No Extra
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDiscountType('custom_pct');
+                        const pct = Math.min(100, Math.max(0, customDiscountPct || 0));
+                        const disc = Math.round((comboSubtotal * pct) / 100);
+                        setAmountReceived(String(Math.max(0, comboSubtotal - disc)));
+                      }}
+                      className={`py-1.5 px-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                        discountType === 'custom_pct'
+                          ? 'border-[#FFD700] bg-amber-500/15 text-[#FFD700]'
+                          : 'border-[#1C1C1C] bg-black/50 text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      Custom %
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDiscountType('cash');
+                        const disc = Math.min(comboSubtotal, Math.max(0, customCashDiscount || 0));
+                        setAmountReceived(String(Math.max(0, comboSubtotal - disc)));
+                      }}
+                      className={`py-1.5 px-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                        discountType === 'cash'
+                          ? 'border-emerald-400 bg-emerald-500/15 text-emerald-400'
+                          : 'border-[#1C1C1C] bg-black/50 text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      Cash Off (₹)
+                    </button>
+                  </div>
+
+                  {discountType === 'custom_pct' && (
+                    <div className="flex items-center justify-between gap-2 bg-black/60 border border-[#1C1C1C] rounded-lg px-3 py-2">
+                      <label className="text-xs text-[#94A3B8]">Discount % (0–100):</label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={customDiscountPct || ''}
+                          placeholder="0"
+                          onChange={(e) => {
+                            const pct = Math.min(100, Math.max(0, Number(e.target.value) || 0));
+                            setCustomDiscountPct(pct);
+                            const disc = Math.round((comboSubtotal * pct) / 100);
+                            setAmountReceived(String(Math.max(0, comboSubtotal - disc)));
+                          }}
+                          className="w-20 px-2.5 py-1 bg-[#050816] border border-[#1C1C1C] rounded-lg text-right font-mono font-bold text-[#FFD700] focus:border-[#FFD700] focus:outline-none text-xs"
+                        />
+                        <span className="text-xs font-mono text-[#94A3B8]">%</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {discountType === 'cash' && (
+                    <div className="space-y-2 bg-black/60 border border-[#1C1C1C] rounded-lg p-2.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        {[50, 100, 200, 500].map(amt => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => {
+                              setCustomCashDiscount(amt);
+                              const disc = Math.min(comboSubtotal, amt);
+                              setAmountReceived(String(Math.max(0, comboSubtotal - disc)));
+                            }}
+                            className={`px-2 py-1 rounded text-[10px] font-mono font-bold border transition-all cursor-pointer ${
+                              customCashDiscount === amt
+                                ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                                : 'border-[#1C1C1C] bg-[#050816] text-[#94A3B8] hover:text-white'
+                            }`}
+                          >
+                            -₹{amt}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs text-[#94A3B8]">Cash Discount (₹):</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={comboSubtotal}
+                          value={customCashDiscount || ''}
+                          placeholder="0"
+                          onChange={(e) => {
+                            const amt = Math.max(0, Number(e.target.value) || 0);
+                            setCustomCashDiscount(amt);
+                            const disc = Math.min(comboSubtotal, amt);
+                            setAmountReceived(String(Math.max(0, comboSubtotal - disc)));
+                          }}
+                          className="w-24 px-2.5 py-1 bg-[#050816] border border-[#1C1C1C] rounded-lg text-right font-mono font-bold text-emerald-400 focus:border-emerald-400 focus:outline-none text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex justify-between items-baseline pt-2 border-t border-[#1C1C1C]">
                   <div>
                     <span className="text-xs text-[#94A3B8]">Total Amount Due</span>
                     <div className="text-[10px] text-emerald-400 font-bold">
-                      Guest saves ₹{(checkoutPack.originalPrice - checkoutPack.comboPrice) * checkoutQuantity}!
+                      Guest saves ₹{(checkoutPack.originalPrice - checkoutPack.comboPrice) * checkoutQuantity + extraDiscountAmount}!
                     </div>
                   </div>
-                  <span className="text-2xl font-black text-[#FFD700] font-mono">
-                    ₹{checkoutPack.comboPrice * checkoutQuantity}
-                  </span>
+                  <div className="text-right">
+                    {extraDiscountAmount > 0 && (
+                      <span className="text-xs font-mono text-[#94A3B8] line-through block">
+                        ₹{comboSubtotal}
+                      </span>
+                    )}
+                    <span className="text-2xl font-black text-[#FFD700] font-mono">
+                      ₹{finalTotalAmount}
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -482,7 +654,7 @@ export const ComboPackSalesCounter: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setPaymentMethod('cash');
-                      setAmountReceived(String(checkoutPack.comboPrice * checkoutQuantity));
+                      setAmountReceived(String(finalTotalAmount));
                     }}
                     className={`p-3 rounded-xl border text-center transition-all cursor-pointer ${
                       paymentMethod === 'cash'
@@ -533,11 +705,11 @@ export const ComboPackSalesCounter: React.FC = () => {
                         className="w-32 px-3 py-1.5 bg-black border border-[#1C1C1C] rounded-lg text-right font-mono font-bold text-white focus:border-[#FFD700] focus:outline-none text-sm"
                       />
                     </div>
-                    {Number(amountReceived) > checkoutPack.comboPrice * checkoutQuantity && (
+                    {Number(amountReceived) > finalTotalAmount && (
                       <div className="flex justify-between items-center text-xs pt-2 border-t border-[#1C1C1C]">
                         <span className="text-[#94A3B8]">Change to Return:</span>
                         <span className="font-mono font-bold text-emerald-400">
-                          ₹{Number(amountReceived) - (checkoutPack.comboPrice * checkoutQuantity)}
+                          ₹{Number(amountReceived) - finalTotalAmount}
                         </span>
                       </div>
                     )}

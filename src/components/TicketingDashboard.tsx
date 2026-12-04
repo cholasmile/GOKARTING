@@ -7,7 +7,7 @@ import {
   Sparkles, RefreshCw, Boxes, Globe, Gift
 } from 'lucide-react';
 import { useAppContext } from '../context/AppContext';
-import { Activity, Payment, FoodOrder, MenuItem } from '../types';
+import { Activity, Payment, FoodOrder, MenuItem, Booking } from '../types';
 import { UnifiedTicketingFlow } from './UnifiedTicketingFlow';
 import { ComboPackSalesCounter } from './ComboPackSalesCounter';
 import { printTicket } from '../lib/printTicket';
@@ -145,6 +145,7 @@ export const TicketingDashboard: React.FC = () => {
   // ── 6. Sales History & Refund State ─────────────────────────────────────
   const [searchTerm, setSearchTerm] = useState('');
   const [methodFilter, setMethodFilter] = useState<'all' | 'cash' | 'upi'>('all');
+  const [abstractScope, setAbstractScope] = useState<'all' | 'ticketing'>('all');
   const [selectedRefundPayment, setSelectedRefundPayment] = useState<Payment | null>(null);
   const [refundReason, setRefundReason] = useState<string>('Customer Cancellation Request');
   const [customRefundReason, setCustomRefundReason] = useState<string>('');
@@ -205,10 +206,9 @@ export const TicketingDashboard: React.FC = () => {
     
     const pad = (n: number) => String(n).padStart(2, '0');
     const todayLocalIso = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-    const todayIso = now.toISOString().split('T')[0];
-    const itemIso = typeof timestampStr === 'string' && timestampStr.includes('-') ? timestampStr.split('T')[0] : '';
+    const itemIso = typeof timestampStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(timestampStr.trim()) ? timestampStr.trim() : '';
     
-    return isSameLocalDate || itemIso === todayLocalIso || itemIso === todayIso;
+    return isSameLocalDate || (itemIso !== '' && itemIso === todayLocalIso);
   };
 
   // ── Cafe POS Order Process ──────────────────────────────────────────────
@@ -402,6 +402,17 @@ export const TicketingDashboard: React.FC = () => {
   };
 
   // ── Unified Deduplicated Payments Base ──────────────────────────────────
+  const bookingByIdMap = new Map<string, Booking>(bookings.map((b: Booking) => [b.id, b]));
+  const getPaymentTimestamp = (p: Payment) => p.timestamp || p.paid_at || p.created_at || p.updatedAt || p.updated_at;
+  const isPaymentSettled = (p: Payment) => {
+    if (p.status === 'paid' || p.status === 'success' || p.payment_status === 'PAID') return true;
+    if (p.status === 'pending' && p.bookingId) {
+      const linked = bookingByIdMap.get(p.bookingId);
+      return linked?.paymentStatus === 'paid';
+    }
+    return false;
+  };
+
   const allDeduplicatedPaymentsMap = new Map<string, Payment>();
   payments.forEach(p => {
     const key = p.bookingId || p.orderId || p.id;
@@ -409,11 +420,14 @@ export const TicketingDashboard: React.FC = () => {
     if (!existing) {
       allDeduplicatedPaymentsMap.set(key, p);
     } else {
-      const isCurrPaid = p.status === 'paid' || p.status === 'success';
-      const isExistPaid = existing.status === 'paid' || existing.status === 'success';
+      const isCurrPaid = isPaymentSettled(p);
+      const isExistPaid = isPaymentSettled(existing);
       if (isCurrPaid && !isExistPaid) {
         allDeduplicatedPaymentsMap.set(key, p);
-      } else if ((isCurrPaid === isExistPaid) && new Date(p.timestamp || p.created_at || 0).getTime() > new Date(existing.timestamp || existing.created_at || 0).getTime()) {
+      } else if (
+        isCurrPaid === isExistPaid &&
+        new Date(getPaymentTimestamp(p) || 0).getTime() > new Date(getPaymentTimestamp(existing) || 0).getTime()
+      ) {
         allDeduplicatedPaymentsMap.set(key, p);
       }
     }
@@ -421,10 +435,17 @@ export const TicketingDashboard: React.FC = () => {
 
   const allConsolidatedPayments = Array.from(allDeduplicatedPaymentsMap.values());
 
-  // Current Day All Paid Transactions (Activities + Cafe Combined)
+  const getNormalizedMethod = (p: Payment): 'cash' | 'upi' | 'card' | 'other' => {
+    const m = (p.method || p.payment_method || '').toLowerCase().trim();
+    if (m === 'cash') return 'cash';
+    if (m === 'upi' || m === 'qrcode' || m === 'qr_code') return 'upi';
+    if (m.startsWith('card')) return 'card';
+    return 'other';
+  };
+
+  // Current Day All Paid Transactions (Activities + Cafe + Gift Combined)
   const todayPaidCounterList = allConsolidatedPayments.filter(p => {
-    const isPaid = p.status === 'paid' || p.status === 'success' || p.payment_status === 'PAID';
-    return isPaid && isDateToday(p.timestamp || p.created_at);
+    return isPaymentSettled(p) && isDateToday(getPaymentTimestamp(p));
   });
 
   const isGiftPayment = (p: Payment) => Boolean(
@@ -451,26 +472,26 @@ export const TicketingDashboard: React.FC = () => {
   const todayGiftRevenue = todayGiftPaidList.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
   const todayCombinedTotalRevenue = todayActivityRevenue + todayFoodRevenue + todayGiftRevenue;
 
+  const todayCombinedCashList = todayPaidCounterList.filter(p => getNormalizedMethod(p) === 'cash');
+  const todayCombinedUpiList = todayPaidCounterList.filter(p => getNormalizedMethod(p) === 'upi');
+  const todayCombinedCashRevenue = todayCombinedCashList.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const todayCombinedCashCount = todayCombinedCashList.length;
+  const todayCombinedUpiRevenue = todayCombinedUpiList.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const todayCombinedUpiCount = todayCombinedUpiList.length;
+
   // Breakdown for Ticketing
   const todayTicketingPaymentsList = allConsolidatedPayments.filter(p => {
-    const isToday = isDateToday(p.timestamp || p.created_at);
-    const isFood = Boolean(
-      p.orderId || 
-      p.activityName === 'Food Street Dining' || 
-      p.activityName?.toLowerCase().includes('food') || 
-      p.activityName?.toLowerCase().includes('cafe') || 
-      p.activityName?.toLowerCase().includes('dining')
-    );
-    const isCashOrUpi = p.method === 'cash' || p.method === 'upi' || p.method === 'qrcode';
+    const isToday = isDateToday(getPaymentTimestamp(p));
+    const isFood = isFoodPayment(p) || isGiftPayment(p);
+    const normMethod = getNormalizedMethod(p);
+    const isCashOrUpi = normMethod === 'cash' || normMethod === 'upi';
     return isToday && !isFood && isCashOrUpi;
   });
 
-  const todayPaidTicketingList = todayTicketingPaymentsList.filter(
-    p => p.status === 'paid' || p.status === 'success' || p.payment_status === 'PAID'
-  );
+  const todayPaidTicketingList = todayTicketingPaymentsList.filter(isPaymentSettled);
 
-  const todayCashList = todayPaidTicketingList.filter(p => p.method === 'cash');
-  const todayUpiList = todayPaidTicketingList.filter(p => p.method === 'upi' || p.method === 'qrcode');
+  const todayCashList = todayPaidTicketingList.filter(p => getNormalizedMethod(p) === 'cash');
+  const todayUpiList = todayPaidTicketingList.filter(p => getNormalizedMethod(p) === 'upi');
 
   const todayCashRevenue = todayCashList.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
   const todayCashCount = todayCashList.length;
@@ -481,10 +502,275 @@ export const TicketingDashboard: React.FC = () => {
   const todayTotalRevenue = todayCashRevenue + todayUpiRevenue;
   const todayTotalCount = todayPaidTicketingList.length;
 
+  // ── Today's Sales Abstract (Activity-Wise & Cash / UPI Breakup) ─────────
+
+  interface AbstractRow {
+    key: string;
+    label: string;
+    category: 'activity' | 'combo' | 'cafe' | 'gift';
+    bills: number;
+    qty: number;
+    cashAmount: number;
+    cashCount: number;
+    upiAmount: number;
+    upiCount: number;
+    otherAmount: number;
+    otherCount: number;
+    totalAmount: number;
+  }
+
+  const buildSalesAbstract = (sourcePayments: Payment[]) => {
+    const rowMap = new Map<string, AbstractRow>();
+
+    sourcePayments.forEach(p => {
+      const booking = p.bookingId ? bookingByIdMap.get(p.bookingId) : undefined;
+      let category: AbstractRow['category'] = 'activity';
+      let label = p.activityName || booking?.activityName || 'Activity Ticket';
+
+      if (isGiftPayment(p)) {
+        category = 'gift';
+        label = 'Gift Shop & Souvenirs';
+      } else if (isFoodPayment(p)) {
+        category = 'cafe';
+        label = 'Cafe & Food Street';
+      } else if (booking?.isComboPack || label.toLowerCase().includes('combo')) {
+        category = 'combo';
+        label = booking?.comboPackName || label;
+      }
+
+      const key = `${category}::${label}`;
+      const existing = rowMap.get(key) || {
+        key,
+        label,
+        category,
+        bills: 0,
+        qty: 0,
+        cashAmount: 0,
+        cashCount: 0,
+        upiAmount: 0,
+        upiCount: 0,
+        otherAmount: 0,
+        otherCount: 0,
+        totalAmount: 0,
+      };
+
+      const amount = Number(p.amount) || 0;
+      const qty = booking?.quantity ? Number(booking.quantity) : 1;
+      const method = getNormalizedMethod(p);
+
+      existing.bills += 1;
+      existing.qty += qty;
+      existing.totalAmount += amount;
+
+      if (method === 'cash') {
+        existing.cashAmount += amount;
+        existing.cashCount += 1;
+      } else if (method === 'upi') {
+        existing.upiAmount += amount;
+        existing.upiCount += 1;
+      } else {
+        existing.otherAmount += amount;
+        existing.otherCount += 1;
+      }
+
+      rowMap.set(key, existing);
+    });
+
+    const categoryOrder: Record<AbstractRow['category'], number> = {
+      activity: 1,
+      combo: 2,
+      cafe: 3,
+      gift: 4,
+    };
+
+    const rows = Array.from(rowMap.values()).sort((a, b) => {
+      if (categoryOrder[a.category] !== categoryOrder[b.category]) {
+        return categoryOrder[a.category] - categoryOrder[b.category];
+      }
+      return b.totalAmount - a.totalAmount;
+    });
+
+    const totals = rows.reduce(
+      (acc, r) => ({
+        bills: acc.bills + r.bills,
+        qty: acc.qty + r.qty,
+        cashAmount: acc.cashAmount + r.cashAmount,
+        cashCount: acc.cashCount + r.cashCount,
+        upiAmount: acc.upiAmount + r.upiAmount,
+        upiCount: acc.upiCount + r.upiCount,
+        otherAmount: acc.otherAmount + r.otherAmount,
+        otherCount: acc.otherCount + r.otherCount,
+        totalAmount: acc.totalAmount + r.totalAmount,
+      }),
+      { bills: 0, qty: 0, cashAmount: 0, cashCount: 0, upiAmount: 0, upiCount: 0, otherAmount: 0, otherCount: 0, totalAmount: 0 }
+    );
+
+    return { rows, totals };
+  };
+
+  const todayAllAbstract = buildSalesAbstract(todayPaidCounterList);
+  const todayTicketingAbstract = buildSalesAbstract(todayActivityPaidList);
+
+  const renderSalesAbstractSection = (options?: { compact?: boolean; allowScopeToggle?: boolean }) => {
+    const scope = options?.allowScopeToggle ? abstractScope : 'all';
+    const { rows, totals } = scope === 'ticketing' ? todayTicketingAbstract : todayAllAbstract;
+    const hasOther = totals.otherAmount > 0;
+
+    return (
+      <div className="bg-[#0A0A0A] border border-[#1C1C1C] rounded-2xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-[#1C1C1C] flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#0F0F0F]">
+          <div className="flex items-center gap-2">
+            <FileText className="w-4 h-4 text-[#40E0D0]" />
+            <div>
+              <h4 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+                Today's Sales Abstract — Activity & Cash / UPI Breakup
+              </h4>
+              <p className="text-[10px] text-[#94A3B8]">
+                {totals.bills} bills ({totals.qty} items/passes) • Cash: ₹{totals.cashAmount.toLocaleString('en-IN')} ({totals.cashCount}) • UPI: ₹{totals.upiAmount.toLocaleString('en-IN')} ({totals.upiCount})
+              </p>
+            </div>
+          </div>
+
+          {options?.allowScopeToggle && (
+            <div className="flex bg-[#0A0A0A] border border-[#1C1C1C] rounded-lg p-0.5 gap-1 self-start sm:self-auto">
+              <button
+                onClick={() => setAbstractScope('all')}
+                className={`px-2.5 py-1 rounded-md text-[10px] font-bold font-mono uppercase transition-all cursor-pointer ${
+                  abstractScope === 'all' ? 'bg-[#00ABAB] text-black' : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                All Counter ({todayAllAbstract.totals.bills})
+              </button>
+              <button
+                onClick={() => setAbstractScope('ticketing')}
+                className={`px-2.5 py-1 rounded-md text-[10px] font-bold font-mono uppercase transition-all cursor-pointer ${
+                  abstractScope === 'ticketing' ? 'bg-cyan-500 text-black' : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                Ticketing Only ({todayTicketingAbstract.totals.bills})
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#1C1C1C] text-[#94A3B8] font-mono text-[10px] uppercase bg-[#0A0A0A]">
+                <th className="py-2.5 px-4">Activity / Category</th>
+                <th className="py-2.5 px-3 text-center">Bills / Qty</th>
+                <th className="py-2.5 px-3 text-right text-emerald-400">Cash (₹)</th>
+                <th className="py-2.5 px-3 text-right text-violet-400">UPI / QR (₹)</th>
+                {hasOther && <th className="py-2.5 px-3 text-right text-blue-400">Card / Other (₹)</th>}
+                <th className="py-2.5 px-4 text-right text-[#40E0D0]">Total Sales (₹)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1C1C1C] font-mono">
+              {rows.length === 0 ? (
+                <tr>
+                  <td colSpan={hasOther ? 6 : 5} className="py-6 text-center text-[#94A3B8] text-xs">
+                    No settled sales recorded yet for today.
+                  </td>
+                </tr>
+              ) : (
+                rows.map(row => {
+                  const badgeStyle =
+                    row.category === 'combo'
+                      ? 'bg-amber-500/15 text-[#FFD700] border-amber-500/30'
+                      : row.category === 'cafe'
+                      ? 'bg-orange-500/15 text-amber-400 border-amber-500/30'
+                      : row.category === 'gift'
+                      ? 'bg-yellow-500/15 text-yellow-400 border-yellow-500/30'
+                      : 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30';
+                  const badgeLabel =
+                    row.category === 'combo' ? 'Combo' : row.category === 'cafe' ? 'Cafe' : row.category === 'gift' ? 'Gift' : 'Activity';
+
+                  return (
+                    <tr key={row.key} className="hover:bg-white/5 transition-colors">
+                      <td className="py-2.5 px-4 font-sans">
+                        <div className="flex items-center gap-2">
+                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border ${badgeStyle}`}>
+                            {badgeLabel}
+                          </span>
+                          <span className="font-semibold text-white">{row.label}</span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-center text-[#94A3B8]">
+                        <span className="text-white font-bold">{row.bills}</span>
+                        {row.qty !== row.bills && <span className="text-[10px] text-[#94A3B8]"> ({row.qty})</span>}
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <span className={row.cashAmount > 0 ? 'text-emerald-400 font-bold' : 'text-[#475569]'}>
+                          ₹{row.cashAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                        </span>
+                        {row.cashCount > 0 && (
+                          <span className="block text-[9px] text-[#94A3B8]">{row.cashCount} {row.cashCount === 1 ? 'bill' : 'bills'}</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <span className={row.upiAmount > 0 ? 'text-violet-400 font-bold' : 'text-[#475569]'}>
+                          ₹{row.upiAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                        </span>
+                        {row.upiCount > 0 && (
+                          <span className="block text-[9px] text-[#94A3B8]">{row.upiCount} {row.upiCount === 1 ? 'txn' : 'txns'}</span>
+                        )}
+                      </td>
+                      {hasOther && (
+                        <td className="py-2.5 px-3 text-right">
+                          <span className={row.otherAmount > 0 ? 'text-blue-400 font-bold' : 'text-[#475569]'}>
+                            ₹{row.otherAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                          </span>
+                          {row.otherCount > 0 && (
+                            <span className="block text-[9px] text-[#94A3B8]">{row.otherCount} {row.otherCount === 1 ? 'txn' : 'txns'}</span>
+                          )}
+                        </td>
+                      )}
+                      <td className="py-2.5 px-4 text-right font-black text-white">
+                        ₹{row.totalAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            {rows.length > 0 && (
+              <tfoot>
+                <tr className="border-t-2 border-[#1C1C1C] bg-[#0F172A]/60 font-mono text-xs">
+                  <td className="py-2.5 px-4 font-black text-white uppercase">Grand Total</td>
+                  <td className="py-2.5 px-3 text-center font-bold text-white">
+                    {totals.bills} <span className="text-[10px] text-[#94A3B8] font-normal">({totals.qty})</span>
+                  </td>
+                  <td className="py-2.5 px-3 text-right font-black text-emerald-400">
+                    ₹{totals.cashAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                    <span className="block text-[9px] text-emerald-400/70 font-normal">{totals.cashCount} cash</span>
+                  </td>
+                  <td className="py-2.5 px-3 text-right font-black text-violet-400">
+                    ₹{totals.upiAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                    <span className="block text-[9px] text-violet-400/70 font-normal">{totals.upiCount} upi</span>
+                  </td>
+                  {hasOther && (
+                    <td className="py-2.5 px-3 text-right font-black text-blue-400">
+                      ₹{totals.otherAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                      <span className="block text-[9px] text-blue-400/70 font-normal">{totals.otherCount} other</span>
+                    </td>
+                  )}
+                  <td className="py-2.5 px-4 text-right font-black text-[#40E0D0] text-sm">
+                    ₹{totals.totalAmount.toLocaleString('en-IN', { minimumFractionDigits: options?.compact ? 0 : 2 })}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      </div>
+    );
+  };
+
   // Filtered transactions for the Current Day Table
   const counterPayments = todayTicketingPaymentsList.filter(p => {
-    if (methodFilter === 'cash' && p.method !== 'cash') return false;
-    if (methodFilter === 'upi' && p.method !== 'upi' && p.method !== 'qrcode') return false;
+    const normMethod = getNormalizedMethod(p);
+    if (methodFilter === 'cash' && normMethod !== 'cash') return false;
+    if (methodFilter === 'upi' && normMethod !== 'upi') return false;
 
     if (!searchTerm) return true;
     const searchLower = searchTerm.toLowerCase();
@@ -495,7 +781,7 @@ export const TicketingDashboard: React.FC = () => {
            p.activityName?.toLowerCase().includes(searchLower) ||
            p.transactionId?.toLowerCase().includes(searchLower) ||
            p.referenceNumber?.toLowerCase().includes(searchLower);
-  }).sort((a, b) => new Date(b.timestamp || b.created_at || 0).getTime() - new Date(a.timestamp || a.created_at || 0).getTime());
+  }).sort((a, b) => new Date(getPaymentTimestamp(b) || 0).getTime() - new Date(getPaymentTimestamp(a) || 0).getTime());
 
   // Print receipt router
   const handlePrintReceipt = (p: any) => {
@@ -612,17 +898,27 @@ export const TicketingDashboard: React.FC = () => {
     setIsRefunding(true);
     setRefundNotice(null);
 
-    const result = cancelAndRefundTicket(
-      selectedRefundPayment.id,
-      finalReason,
-      refundMethodInput,
-      refAmt
-    );
+    const result = cancelAndRefundTicket({
+      bookingId: selectedRefundPayment.bookingId || selectedRefundPayment.orderId || selectedRefundPayment.id,
+      ticketId: selectedRefundPayment.ticketId,
+      reason: finalReason,
+      refundAmount: refAmt,
+      refundMethod: refundMethodInput,
+      staffName: currentUser?.name || 'Staff Counter',
+    });
 
     setIsRefunding(false);
 
     if (result.success) {
-      setRefundSuccessReceipt(result.receipt);
+      const receiptObj = result.refundReceipt || (result as any).receipt;
+      setRefundSuccessReceipt(
+        receiptObj
+          ? {
+              ...receiptObj,
+              receiptId: receiptObj.receiptId || receiptObj.ticketId || receiptObj.bookingId || selectedRefundPayment.id,
+            }
+          : null
+      );
       setRefundNotice(`Refund of ₹${refAmt} processed successfully via ${refundMethodInput.toUpperCase()}.`);
     } else {
       alert(result.message || 'Refund failed to process.');
@@ -1008,22 +1304,30 @@ export const TicketingDashboard: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-3 bg-[#0A0A0A] border border-[#1C1C1C] rounded-xl flex items-center justify-between">
+              <div className="p-3 bg-[#0A0A0A] border border-emerald-500/20 rounded-xl flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Banknote className="w-4 h-4 text-emerald-400" />
                   <span className="text-xs text-[#94A3B8]">Today's Cash:</span>
                 </div>
-                <span className="text-sm font-bold font-mono text-emerald-400">₹{todayCashRevenue.toLocaleString('en-IN')}</span>
+                <div className="text-right">
+                  <span className="text-sm font-bold font-mono text-emerald-400">₹{todayCombinedCashRevenue.toLocaleString('en-IN')}</span>
+                  <div className="text-[9px] text-[#94A3B8] font-mono">{todayCombinedCashCount} bills</div>
+                </div>
               </div>
 
-              <div className="p-3 bg-[#0A0A0A] border border-[#1C1C1C] rounded-xl flex items-center justify-between">
+              <div className="p-3 bg-[#0A0A0A] border border-violet-500/20 rounded-xl flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Smartphone className="w-4 h-4 text-violet-400" />
                   <span className="text-xs text-[#94A3B8]">Today's UPI:</span>
                 </div>
-                <span className="text-sm font-bold font-mono text-violet-400">₹{todayUpiRevenue.toLocaleString('en-IN')}</span>
+                <div className="text-right">
+                  <span className="text-sm font-bold font-mono text-violet-400">₹{todayCombinedUpiRevenue.toLocaleString('en-IN')}</span>
+                  <div className="text-[9px] text-[#94A3B8] font-mono">{todayCombinedUpiCount} txns</div>
+                </div>
               </div>
             </div>
+
+            {renderSalesAbstractSection({ compact: true })}
           </div>
         </div>
       )}
@@ -2623,6 +2927,9 @@ export const TicketingDashboard: React.FC = () => {
             </div>
           </div>
 
+          {/* Today's Sales Abstract (Activity-Wise & Cash / UPI Breakup) */}
+          {renderSalesAbstractSection({ allowScopeToggle: true })}
+
           {/* Transactions Table */}
           <div className="border border-[#1C1C1C] rounded-2xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -2648,7 +2955,7 @@ export const TicketingDashboard: React.FC = () => {
                     </tr>
                   ) : (
                     counterPayments.map(p => {
-                      const isCash = p.method === 'cash';
+                      const isCash = getNormalizedMethod(p) === 'cash';
                       const isRefunded = p.status === 'refunded' || p.status === 'cancelled';
 
                       return (

@@ -1,1 +1,98 @@
-[]
+[
+  {
+    "id": "redemp-bk-POS-3D7172-1796351932382-5742-act-dynamic-1787664216318",
+    "ticketId": "tkt-bk-POS-3D7172-1796351932382-5742",
+    "bookingId": "bk-POS-3D7172-1796351932382-5742",
+    "customerName": "cc",
+    "customerPhone": "9894020880",
+    "customerEmail": "9894020880@guest.deuce.local",
+    "comboPackId": "combo-1793850803664-89vbg",
+    "comboPackName": "Golden Package – Double Kart",
+    "activityId": "act-dynamic-1787664216318",
+    "activityName": "CAR SIMIMULATORS ",
+    "packageId": "pkg-1787664158604",
+    "packageName": "Quick ride ",
+    "unitOrDuration": "2 Session",
+    "totalQuantity": 1,
+    "redeemedQuantity": 0,
+    "remainingQuantity": 1,
+    "status": "pending",
+    "history": [],
+    "auditTrail": [
+      {
+        "action": "CREATED",
+        "performedBy": "Ticket Counter Staff",
+        "timestamp": "2026-12-04T02:38:52.740Z",
+        "details": "Combo ticket issued: 1x CAR SIMIMULATORS  (2 Session)",
+        "newStatus": "pending"
+      }
+    ],
+    "createdAt": "2026-12-04T02:38:52.740Z",
+    "updatedAt": "2026-12-04T02:38:52.740Z",
+    "organizationId": "org_deuce_default"
+  },
+  {
+    "id": "redemp-bk-POS-3D7172-1796351932382-5742-act-air-gun",
+    "ticketId": "tkt-bk-POS-3D7172-1796351932382-5742",
+    "bookingId": "bk-POS-3D7172-1796351932382-5742",
+    "customerName": "cc",
+    "customerPhone": "9894020880",
+    "customerEmail": "9894020880@guest.deuce.local",
+    "comboPackId": "combo-1793850803664-89vbg",
+    "comboPackName": "Golden Package – Double Kart",
+    "activityId": "act-air-gun",
+    "activityName": "Precision Air Gun Shooting",
+    "packageId": "pkg-shoot-1",
+    "packageName": "Starter Aim",
+    "unitOrDuration": "2 Session",
+    "totalQuantity": 1,
+    "redeemedQuantity": 0,
+    "remainingQuantity": 1,
+    "status": "pending",
+    "history": [],
+    "auditTrail": [
+      {
+        "action": "CREATED",
+        "performedBy": "Ticket Counter Staff",
+        "timestamp": "2026-12-04T02:38:52.740Z",
+        "details": "Combo ticket issued: 1x Precision Air Gun Shooting (2 Session)",
+        "newStatus": "pending"
+      }
+    ],
+    "createdAt": "2026-12-04T02:38:52.740Z",
+    "updatedAt": "2026-12-04T02:38:52.740Z",
+    "organizationId": "org_deuce_default"
+  },
+  {
+    "id": "redemp-bk-POS-3D7172-1796351932382-5742-act-go-karting",
+    "ticketId": "tkt-bk-POS-3D7172-1796351932382-5742",
+    "bookingId": "bk-POS-3D7172-1796351932382-5742",
+    "customerName": "cc",
+    "customerPhone": "9894020880",
+    "customerEmail": "9894020880@guest.deuce.local",
+    "comboPackId": "combo-1793850803664-89vbg",
+    "comboPackName": "Golden Package – Double Kart",
+    "activityId": "act-go-karting",
+    "activityName": "Deuce Go-Karting",
+    "packageId": "pkg-1793846723014",
+    "packageName": "Double Co-Pilot Ride ",
+    "unitOrDuration": "Double Co-Pilot Ride ",
+    "totalQuantity": 1,
+    "redeemedQuantity": 0,
+    "remainingQuantity": 1,
+    "status": "pending",
+    "history": [],
+    "auditTrail": [
+      {
+        "action": "CREATED",
+        "performedBy": "Ticket Counter Staff",
+        "timestamp": "2026-12-04T02:38:52.740Z",
+        "details": "Combo ticket issued: 1x Deuce Go-Karting (Double Co-Pilot Ride )",
+        "newStatus": "pending"
+      }
+    ],
+    "createdAt": "2026-12-04T02:38:52.740Z",
+    "updatedAt": "2026-12-04T02:38:52.740Z",
+    "organizationId": "org_deuce_default"
+  }
+]

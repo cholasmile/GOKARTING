@@ -1,6 +1,11 @@
 import { db, SyncQueueItem } from '../db/db';
 import { supabase, isSupabaseConfigured } from './supabase';
 import { salesSummaryEngine } from './salesSummaryEngine';
+import { devLog, queryCache } from './supabaseQueryHelper';
+
+const MAX_SYNC_RETRIES = 5;
+const FOCUS_SYNC_COOLDOWN_MS = 30_000;
+const AUTO_RETRY_INTERVAL_MS = 60_000;
 
 export type SyncStatus = 'idle' | 'syncing' | 'error';
 
@@ -219,6 +224,16 @@ class SyncEngine {
   private syncCompletedListeners: ((syncedCount: number) => void)[] = [];
   private lastSyncTime: string = '';
   private autoRetryTimer: any = null;
+  private lastFocusSyncAt: number = 0;
+  private sseReconnectAttempts: number = 0;
+  private sseReconnectTimer: any = null;
+  private nextRetryAtMap = new Map<number, number>();
+  private boundHandlers: {
+    online?: () => void;
+    offline?: () => void;
+    focus?: () => void;
+    visibility?: () => void;
+  } = {};
 
   constructor() {
     // Load last sync time from localStorage if available
@@ -228,42 +243,48 @@ class SyncEngine {
       } catch (e) {}
 
       // 1. Online reconnection event
-      window.addEventListener('online', () => {
-        console.log('[SyncEngine] Network reconnected – triggering immediate sync and subscribing to realtime');
+      this.boundHandlers.online = () => {
+        devLog('[SyncEngine] Network reconnected – triggering immediate sync and subscribing to realtime');
+        this.sseReconnectAttempts = 0;
         this.triggerSync();
-        this.setupRealtimeSubscription(true);
-      });
+        this.setupRealtimeSubscription(false);
+      };
+      window.addEventListener('online', this.boundHandlers.online);
 
       // 2. Offline event
-      window.addEventListener('offline', () => {
-        console.log('[SyncEngine] Network went offline – operating in offline-first mode');
+      this.boundHandlers.offline = () => {
+        devLog('[SyncEngine] Network went offline – operating in offline-first mode');
         this.isRealtimeActive = false;
         if (this.eventSource) {
           try { this.eventSource.close(); } catch (e) {}
           this.eventSource = null;
         }
         this.broadcastStatus('idle');
-      });
+      };
+      window.addEventListener('offline', this.boundHandlers.offline);
 
-      // 3. Tab focus / activation sync
-      window.addEventListener('focus', () => {
-        if (typeof navigator !== 'undefined' && navigator.onLine) {
-          this.triggerSync();
-          if (!this.eventSource) {
-            this.setupRealtimeSubscription(true);
-          }
+      // 3. Tab focus / activation sync (debounced with 30s cooldown, never tears down active Supabase channel)
+      const handleTabActive = () => {
+        if (typeof navigator === 'undefined' || !navigator.onLine) return;
+        const now = Date.now();
+        if (now - this.lastFocusSyncAt < FOCUS_SYNC_COOLDOWN_MS) return;
+        this.lastFocusSyncAt = now;
+        this.triggerSync();
+        if (isSupabaseConfigured && supabase && !this.realTimeChannel) {
+          this.setupSupabaseRealtimeSubscription(false);
         }
-      });
+      };
+
+      this.boundHandlers.focus = handleTabActive;
+      window.addEventListener('focus', this.boundHandlers.focus);
 
       // 4. Document visibility change
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && typeof navigator !== 'undefined' && navigator.onLine) {
-          this.triggerSync();
-          if (!this.eventSource) {
-            this.setupRealtimeSubscription(true);
-          }
+      this.boundHandlers.visibility = () => {
+        if (document.visibilityState === 'visible') {
+          handleTabActive();
         }
-      });
+      };
+      document.addEventListener('visibilitychange', this.boundHandlers.visibility);
 
       // 5. Cross-tab broadcast channel for immediate multi-tab sync on same machine
       try {
@@ -279,21 +300,54 @@ class SyncEngine {
         console.warn('[SyncEngine] BroadcastChannel not supported in this environment');
       }
 
-      // 6. Periodic background retry check (every 15s) for any lingering pending/failed items
+      // 6. Periodic background retry check (every 60s) with max retry cap & exponential backoff
       this.autoRetryTimer = setInterval(() => {
         if (typeof navigator !== 'undefined' && navigator.onLine) {
           this.checkAndAutoRetry();
         }
-      }, 15000);
+      }, AUTO_RETRY_INTERVAL_MS);
     }
 
     // Initialize realtime connections on startup
     if (typeof window !== 'undefined' && navigator.onLine) {
-      this.setupRealtimeSubscription();
+      this.setupRealtimeSubscription(false);
       // Initial startup sync
       setTimeout(() => {
         this.triggerSync();
       }, 500);
+    }
+  }
+
+  public isRealtimeConnected(): boolean {
+    return this.isRealtimeActive;
+  }
+
+  public destroy(): void {
+    if (this.autoRetryTimer) {
+      clearInterval(this.autoRetryTimer);
+      this.autoRetryTimer = null;
+    }
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.eventSource) {
+      try { this.eventSource.close(); } catch {}
+      this.eventSource = null;
+    }
+    if (this.realTimeChannel && supabase) {
+      try { supabase.removeChannel(this.realTimeChannel); } catch {}
+      this.realTimeChannel = null;
+    }
+    if (this.broadcastChannel) {
+      try { this.broadcastChannel.close(); } catch {}
+      this.broadcastChannel = null;
+    }
+    if (typeof window !== 'undefined') {
+      if (this.boundHandlers.online) window.removeEventListener('online', this.boundHandlers.online);
+      if (this.boundHandlers.offline) window.removeEventListener('offline', this.boundHandlers.offline);
+      if (this.boundHandlers.focus) window.removeEventListener('focus', this.boundHandlers.focus);
+      if (this.boundHandlers.visibility) document.removeEventListener('visibilitychange', this.boundHandlers.visibility);
     }
   }
 
@@ -363,11 +417,12 @@ class SyncEngine {
     }
 
     try {
-      console.log('[SyncEngine] Connecting to Central Backend SSE Stream (/api/sync/events)...');
+      devLog('[SyncEngine] Connecting to Central Backend SSE Stream (/api/sync/events)...');
       this.eventSource = new EventSource('/api/sync/events');
 
       this.eventSource.onopen = () => {
-        console.log('[SyncEngine SSE]: CONNECTED & ACTIVE');
+        devLog('[SyncEngine SSE]: CONNECTED & ACTIVE');
+        this.sseReconnectAttempts = 0;
         this.isRealtimeActive = true;
         this.broadcastStatus('idle');
       };
@@ -377,7 +432,7 @@ class SyncEngine {
         try {
           const parsed = JSON.parse(e.data);
           if (parsed && parsed.table && parsed.record) {
-            console.log('[SyncEngine SSE Event Received]:', parsed.eventType, parsed.table);
+            devLog('[SyncEngine SSE Event Received]:', parsed.eventType, parsed.table);
             this.handleIncomingRealtimePayload(parsed);
           }
         } catch (err) {
@@ -392,11 +447,17 @@ class SyncEngine {
           if (this.eventSource) this.eventSource.close();
         } catch (e) {}
         this.eventSource = null;
-        setTimeout(() => {
+
+        // Cap SSE reconnect attempts with exponential backoff (prevents infinite reconnect loops on serverless/Vercel)
+        if (this.sseReconnectAttempts >= 3) return;
+        this.sseReconnectAttempts++;
+        const delayMs = Math.min(5000 * Math.pow(2, this.sseReconnectAttempts - 1), 60000);
+        if (this.sseReconnectTimer) clearTimeout(this.sseReconnectTimer);
+        this.sseReconnectTimer = setTimeout(() => {
           if (typeof navigator !== 'undefined' && navigator.onLine) {
             this.setupBackendSSESubscription(true);
           }
-        }, 5000);
+        }, delayMs);
       };
     } catch (err) {
       console.warn('[SyncEngine] Backend SSE stream setup error:', err);
@@ -415,13 +476,14 @@ class SyncEngine {
     }
 
     try {
-      console.log('[SyncEngine] Subscribing to Supabase Realtime Data Channels...');
-      const channel = supabase.channel('public-db-realtime-changes-' + Date.now());
+      devLog('[SyncEngine] Subscribing to Supabase Realtime Data Channels...');
+      // Use a single deterministic channel name to prevent duplicate subscriptions
+      const channel = supabase.channel('deuce-public-realtime');
 
+      // Only subscribe to core tables physically present in Supabase
       const tablesToWatch = [
         'bookings', 'tickets', 'payments', 'food_orders',
-        'inventory', 'menu_items', 'activities', 'food_vendors', 'users',
-        'karts', 'sessions', 'waivers', 'lap_records'
+        'inventory', 'menu_items', 'activities', 'food_vendors', 'users'
       ];
 
       for (const t of tablesToWatch) {
@@ -429,7 +491,7 @@ class SyncEngine {
           'postgres_changes',
           { event: '*', schema: 'public', table: t },
           (payload: any) => {
-            console.log('[SyncEngine Realtime Event Received: ' + t + ']:', payload.eventType);
+            devLog('[SyncEngine Realtime Event Received: ' + t + ']:', payload.eventType);
             this.handleIncomingRealtimePayload(payload);
           }
         );
@@ -437,10 +499,8 @@ class SyncEngine {
 
       this.realTimeChannel = channel.subscribe((status: string) => {
         if (status === 'SUBSCRIBED') {
-          console.log('[SyncEngine Realtime Stream]: CONNECTED & ACTIVE');
+          devLog('[SyncEngine Realtime Stream]: CONNECTED & ACTIVE');
           this.isRealtimeActive = true;
-          // Trigger authoritative sync to catch up on any missed records
-          this.notifySyncCompleted(0);
         } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
           this.isRealtimeActive = false;
         }
@@ -466,6 +526,10 @@ class SyncEngine {
     const record = (newRecord && Object.keys(newRecord).length > 0 ? newRecord : oldRecord) || payload.record;
 
     if (!table || !record) return;
+
+    // Invalidate query cache for this table so subsequent reads reflect the latest state
+    const supabaseTable = TABLE_MAP_TO_SUPABASE[table] || table;
+    queryCache.invalidateTable(supabaseTable);
 
     // 1. Write immediately into local Dexie IndexedDB
     const dexieTableName = TABLE_MAP_TO_DEXIE[table] || table;
@@ -498,6 +562,9 @@ class SyncEngine {
    */
   public async queueOperation(table: string, action: 'insert' | 'update' | 'delete', payload: any) {
     if (!payload) return;
+
+    // Invalidate cached queries for this table on local mutation
+    queryCache.invalidateTable(TABLE_MAP_TO_SUPABASE[table] || table);
 
     // Ensure updatedAt timestamp is always present
     const now = new Date().toISOString();
@@ -595,28 +662,37 @@ class SyncEngine {
   private async checkAndAutoRetry() {
     if (this.isSyncing) return;
     try {
-      const count = await db.syncQueue
+      const now = Date.now();
+      const candidates = await db.syncQueue
         .where('status')
         .anyOf(['pending', 'failed'])
-        .count();
-      if (count > 0) {
-        console.log(`[SyncEngine] Auto-retry triggered for ${count} pending/failed items`);
-        this.triggerSync();
+        .toArray();
+      const eligible = candidates.filter(item => {
+        if ((item.retryCount || 0) >= MAX_SYNC_RETRIES) return false;
+        if (item.id && this.nextRetryAtMap.has(item.id)) {
+          return now >= (this.nextRetryAtMap.get(item.id) || 0);
+        }
+        return true;
+      });
+      if (eligible.length > 0) {
+        devLog(`[SyncEngine] Auto-retry triggered for ${eligible.length} eligible items`);
+        this.triggerSync(false);
       }
     } catch (e) {}
   }
 
   /**
    * Main synchronization routine. Flushes all pending and failed operations to server/cloud.
+   * @param includeExhausted When true (manual sync), retries items that hit MAX_SYNC_RETRIES.
    */
-  public async triggerSync(): Promise<{ success: boolean; syncedCount: number }> {
+  public async triggerSync(includeExhausted = false): Promise<{ success: boolean; syncedCount: number }> {
     if (this.isSyncing) {
-      console.log('[SyncEngine] Sync already in progress, skipping duplicate trigger.');
+      devLog('[SyncEngine] Sync already in progress, skipping duplicate trigger.');
       return { success: false, syncedCount: 0 };
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      console.log('[SyncEngine] Device is offline. Sync skipped until connection returns.');
+      devLog('[SyncEngine] Device is offline. Sync skipped until connection returns.');
       await this.broadcastStatus('idle');
       return { success: false, syncedCount: 0 };
     }
@@ -627,11 +703,21 @@ class SyncEngine {
     let totalSynced = 0;
 
     try {
-      // Find all items that need to be synced (pending, failed, or previously stuck in syncing)
-      const pendingItems = await db.syncQueue
+      const now = Date.now();
+      // Find all items that need to be synced, excluding permanently failed items unless manually retried
+      const allQueued = await db.syncQueue
         .where('status')
         .anyOf(['pending', 'failed', 'syncing'])
         .toArray();
+
+      const pendingItems = allQueued.filter(item => {
+        if (includeExhausted) return true;
+        if ((item.retryCount || 0) >= MAX_SYNC_RETRIES) return false;
+        if (item.status === 'failed' && item.id && this.nextRetryAtMap.has(item.id)) {
+          return now >= (this.nextRetryAtMap.get(item.id) || 0);
+        }
+        return true;
+      });
 
       if (pendingItems.length === 0) {
         await this.broadcastStatus('idle');
@@ -639,7 +725,7 @@ class SyncEngine {
         return { success: true, syncedCount: 0 };
       }
 
-      console.log(`[SyncEngine] Starting synchronization of ${pendingItems.length} records...`);
+      devLog(`[SyncEngine] Starting synchronization of ${pendingItems.length} records...`);
 
       // Mark items as 'syncing'
       for (const item of pendingItems) {
@@ -675,7 +761,7 @@ class SyncEngine {
           const data = await res.json();
           if (data && data.success) {
             apiBatchSuccess = true;
-            console.log(`[SyncEngine] Backend /api/sync/batch acknowledged ${sortedItems.length} items.`);
+            devLog(`[SyncEngine] Backend /api/sync/batch acknowledged ${sortedItems.length} items.`);
           }
         }
       } catch (err) {
@@ -768,25 +854,34 @@ class SyncEngine {
             if (itemSuccess) {
               supabaseSuccessCount++;
               if (item.id) {
+                this.nextRetryAtMap.delete(item.id);
                 await db.syncQueue.update(item.id, { status: 'synced' });
                 await db.syncQueue.delete(item.id);
                 totalSynced++;
               }
             } else if (!apiBatchSuccess) {
               if (item.id) {
+                const nextCount = (item.retryCount || 0) + 1;
+                const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
+                this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
                 await db.syncQueue.update(item.id, {
                   status: 'failed',
-                  retryCount: (item.retryCount || 0) + 1,
-                  error: 'Supabase upsert rejected or failed'
+                  retryCount: nextCount,
+                  error: nextCount >= MAX_SYNC_RETRIES
+                    ? 'Max retries reached — paused until manual sync'
+                    : 'Supabase upsert rejected or failed'
                 });
               }
             }
           } catch (itemErr: any) {
             console.warn(`[SyncEngine] Supabase item sync exception (${item.table}):`, itemErr);
             if (!apiBatchSuccess && item.id) {
+              const nextCount = (item.retryCount || 0) + 1;
+              const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
+              this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
               await db.syncQueue.update(item.id, {
                 status: 'failed',
-                retryCount: (item.retryCount || 0) + 1,
+                retryCount: nextCount,
                 error: itemErr?.message || String(itemErr)
               });
             }
@@ -812,7 +907,7 @@ class SyncEngine {
         localStorage.setItem('deuce_last_sync_time', nowIso);
       } catch (e) {}
 
-      console.log(`[SyncEngine] Synchronisation completed. ${totalSynced}/${pendingItems.length} records successfully uploaded.`);
+      devLog(`[SyncEngine] Synchronisation completed. ${totalSynced}/${pendingItems.length} records successfully uploaded.`);
 
       // Notify AppContext & UI to refresh fresh authoritative data
       if (totalSynced > 0 || apiBatchSuccess || supabaseSuccessCount > 0) {
