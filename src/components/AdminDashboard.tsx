@@ -24,6 +24,7 @@ import { FoodStreetInventoryPanel } from './admin/FoodStreetInventoryPanel';
 import { BulkAddMenuModal } from './BulkAddMenuModal';
 import { SalesAnalyticsDashboard } from './admin/SalesAnalyticsDashboard';
 import { DataSafetyBackupModal } from './admin/DataSafetyBackupModal';
+import { DatabaseSyncManagement } from './admin/DatabaseSyncManagement';
 import { OnlineBookingsManager } from './OnlineBookingsManager';
 import { compressImageFile } from '../lib/imageUtils';
 import { INITIAL_COMBO_PACKS } from '../data/initialData';
@@ -3462,6 +3463,7 @@ export const AdminDashboard: React.FC = () => {
       {/* ----------------------------------------------------------------- */}
       {activeTab === 'database' && (
         <div className="space-y-6">
+          <DatabaseSyncManagement />
           <div className="glass-panel p-6 rounded-3xl border border-[#00ABAB]/30  relative overflow-hidden space-y-4">
             <div className="absolute top-0 right-0 w-32 h-32 bg-[#0A0A0A] rounded-full blur-3xl pointer-events-none"></div>
             

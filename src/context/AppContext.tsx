@@ -23,12 +23,14 @@ import { abstractSalesEngine } from '../lib/abstractSalesEngine';
 import {
   safeSelect,
   fetchPaginatedTable,
+  fetchIncrementalTable,
   queryCache,
   CACHE_TTL,
   getDateDaysAgo,
   devLog,
   PaginatedResult
 } from '../lib/supabaseQueryHelper';
+import { supabaseTelemetry } from '../lib/supabaseTelemetry';
 import { INITIAL_USERS, INITIAL_ACTIVITIES, INITIAL_COMBO_PACKS, INITIAL_FOOD_VENDORS, INITIAL_GIFT_ITEMS } from '../data/initialData';
 
 interface AppContextProps {
@@ -1269,6 +1271,25 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           safeSelect('users', { cacheKey: 'users:all', ttlMs: CACHE_TTL.CATALOG })
         ]);
 
+        const advanceCheckpoint = (table: string, rows: any[] | null | undefined) => {
+          if (!Array.isArray(rows) || rows.length === 0) return;
+          let maxTs = '';
+          for (const r of rows) {
+            if (r?.updatedAt && String(r.updatedAt) > maxTs) maxTs = String(r.updatedAt);
+          }
+          if (maxTs) syncEngine.setCheckpoint(table, maxTs);
+        };
+
+        advanceCheckpoint('activities', dbActivities);
+        advanceCheckpoint('food_vendors', dbVendors);
+        advanceCheckpoint('menu_items', dbMenuItems);
+        advanceCheckpoint('inventory', dbInventory);
+        advanceCheckpoint('bookings', dbBookings);
+        advanceCheckpoint('tickets', dbTickets);
+        advanceCheckpoint('food_orders', dbOrders);
+        advanceCheckpoint('payments', dbPayments);
+        advanceCheckpoint('users', dbUsers);
+
         if (dbActivities && dbActivities.length > 0) {
           const cleanActivities = (dbActivities as Activity[]).filter(a => a.id !== 'act-gaming-pc' && !a.id?.toLowerCase().includes('gaming') && !(a.type as string)?.toLowerCase().includes('gaming') && !a.name?.toLowerCase().includes('gaming'));
           setActivities(prev => {
@@ -1443,14 +1464,36 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       // Express backend data will NOT overwrite these tables to prevent stale data wins.
       const sbPopulated = new Set<string>();
 
-      // 1. If Supabase is configured, pull latest authoritative records using explicit columns,
-      //    TTL cache, and a rolling 30-day window for transactional tables.
-      if (isSupabaseConfigured && supabase) {
+      // 1. If Supabase is configured, pull incremental changes using per-table checkpoints.
+      //    Full 30-day bootstrap runs only if a table has no checkpoint yet (new device / empty DB).
+      if (isSupabaseConfigured && supabase && !supabaseTelemetry.isQuotaExceeded()) {
         try {
-          if (force) {
-            queryCache.clearAll();
-          }
           const rollingStartDate = getDateDaysAgo(30);
+          const pullTableSmart = async (
+            table: string,
+            fallbackOpts: Parameters<typeof safeSelect>[1]
+          ) => {
+            const cp = syncEngine.getCheckpoint(table);
+            if (cp) {
+              const inc = await fetchIncrementalTable(table, cp, { pageSize: 100, maxPages: 5 });
+              if (!inc.error) {
+                if (inc.nextCheckpoint && inc.nextCheckpoint !== cp) {
+                  syncEngine.setCheckpoint(table, inc.nextCheckpoint);
+                }
+                return { data: inc.data, isIncremental: true };
+              }
+            }
+            const res = await safeSelect(table, fallbackOpts);
+            if (Array.isArray(res.data) && res.data.length > 0) {
+              let maxTs = '';
+              for (const r of res.data as any[]) {
+                if (r?.updatedAt && String(r.updatedAt) > maxTs) maxTs = String(r.updatedAt);
+              }
+              if (maxTs) syncEngine.setCheckpoint(table, maxTs);
+            }
+            return { data: res.data, isIncremental: false };
+          };
+
           const [
             { data: sbBookings },
             { data: sbTickets },
@@ -1462,15 +1505,15 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
             { data: sbVendors },
             { data: sbInventory }
           ] = await Promise.all([
-            safeSelect('bookings', { cacheKey: `bookings:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'bookingDate', ascending: false }, limit: 500 }),
-            safeSelect('tickets', { cacheKey: `tickets:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'date', ascending: false }, limit: 500 }),
-            safeSelect('payments', { cacheKey: `payments:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'timestamp', startDate: rollingStartDate, orderBy: { column: 'timestamp', ascending: false }, limit: 500 }),
-            safeSelect('food_orders', { cacheKey: `food_orders:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'createdAt', startDate: rollingStartDate, orderBy: { column: 'createdAt', ascending: false }, limit: 500 }),
-            safeSelect('users', { cacheKey: 'users:all', ttlMs: CACHE_TTL.CATALOG }),
-            safeSelect('activities', { cacheKey: 'activities:all', ttlMs: CACHE_TTL.CATALOG }),
-            safeSelect('menu_items', { cacheKey: 'menu_items:all', ttlMs: CACHE_TTL.CATALOG }),
-            safeSelect('food_vendors', { cacheKey: 'food_vendors:all', ttlMs: CACHE_TTL.CATALOG }),
-            safeSelect('inventory', { cacheKey: 'inventory:all', ttlMs: CACHE_TTL.CATALOG })
+            pullTableSmart('bookings', { cacheKey: `bookings:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'bookingDate', ascending: false }, limit: 500, isEssential: true }),
+            pullTableSmart('tickets', { cacheKey: `tickets:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'date', startDate: rollingStartDate, orderBy: { column: 'date', ascending: false }, limit: 500, isEssential: true }),
+            pullTableSmart('payments', { cacheKey: `payments:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'timestamp', startDate: rollingStartDate, orderBy: { column: 'timestamp', ascending: false }, limit: 500, isEssential: true }),
+            pullTableSmart('food_orders', { cacheKey: `food_orders:recent:${rollingStartDate}`, ttlMs: CACHE_TTL.TRANSACTIONAL, dateColumn: 'createdAt', startDate: rollingStartDate, orderBy: { column: 'createdAt', ascending: false }, limit: 500 }),
+            pullTableSmart('users', { cacheKey: 'users:all', ttlMs: CACHE_TTL.CATALOG }),
+            pullTableSmart('activities', { cacheKey: 'activities:all', ttlMs: CACHE_TTL.CATALOG }),
+            pullTableSmart('menu_items', { cacheKey: 'menu_items:all', ttlMs: CACHE_TTL.CATALOG }),
+            pullTableSmart('food_vendors', { cacheKey: 'food_vendors:all', ttlMs: CACHE_TTL.CATALOG }),
+            pullTableSmart('inventory', { cacheKey: 'inventory:all', ttlMs: CACHE_TTL.CATALOG })
           ]);
 
         if (Array.isArray(sbBookings) && sbBookings.length > 0) {

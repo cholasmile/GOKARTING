@@ -2,6 +2,7 @@ import { db, SyncQueueItem } from '../db/db';
 import { supabase, isSupabaseConfigured } from './supabase';
 import { salesSummaryEngine } from './salesSummaryEngine';
 import { devLog, queryCache } from './supabaseQueryHelper';
+import { supabaseTelemetry, estimateJsonBytes } from './supabaseTelemetry';
 
 const MAX_SYNC_RETRIES = 5;
 const FOCUS_SYNC_COOLDOWN_MS = 30_000;
@@ -92,7 +93,11 @@ export const TABLE_MAP_TO_SUPABASE: Record<string, string> = {
   'karts': 'karts',
   'sessions': 'sessions',
   'waivers': 'waivers',
-  'inventory': 'inventory'
+  'inventory': 'inventory',
+  'comboPacks': 'combo_packs',
+  'combo_packs': 'combo_packs',
+  'comboRedemptions': 'combo_redemptions',
+  'combo_redemptions': 'combo_redemptions'
   // NOTE: staffAttendance, shifts, leaveRequests, suppliers, purchaseItems,
   // dayExpenses, financeAuditLogs, foodStreetPurchases, stockMovements, menuItemRecipes
   // do NOT have Supabase tables in the current schema. Operations for these tables
@@ -188,6 +193,16 @@ export const SUPABASE_COLUMNS: Record<string, string[]> = {
     'id', 'sessionId', 'driverId', 'driverName', 'kartId', 'kartNumber',
     'lapNumber', 'lapTime', 'sector1Time', 'sector2Time', 'sector3Time',
     'timestamp', 'isFastestLap', 'updatedAt'
+  ],
+  'combo_packs': [
+    'id', 'name', 'description', 'price', 'originalPrice', 'image',
+    'isActive', 'validityDays', 'entitlements', 'updatedAt'
+  ],
+  'combo_redemptions': [
+    'id', 'comboPackId', 'comboPackName', 'bookingId', 'ticketId',
+    'customerName', 'customerPhone', 'activityId', 'activityName',
+    'redeemedQuantity', 'remainingQuantity', 'redeemedBy', 'terminalId',
+    'redeemedAt', 'updatedAt'
   ]
 };
 
@@ -197,11 +212,15 @@ const TABLE_DEPENDENCY_ORDER: string[] = [
   'food_vendors',
   'vendors',
   'activities',
+  'combo_packs',
+  'comboPacks',
   'menu_items',
   'menuItems',
   'inventory',
   'bookings',
   'tickets',
+  'combo_redemptions',
+  'comboRedemptions',
   'food_orders',
   'orders',
   'payments',
@@ -320,6 +339,45 @@ class SyncEngine {
 
   public isRealtimeConnected(): boolean {
     return this.isRealtimeActive;
+  }
+
+  public getActiveRealtimeCount(): number {
+    return this.isRealtimeActive && this.realTimeChannel ? 1 : 0;
+  }
+
+  // ── Per-table Incremental Sync Checkpoints ────────────────────────────────
+  private static CHECKPOINT_KEY = 'deuce_sync_checkpoints_v1';
+
+  public getAllCheckpoints(): Record<string, string> {
+    if (typeof window === 'undefined') return {};
+    try {
+      const raw = localStorage.getItem(SyncEngine.CHECKPOINT_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  public getCheckpoint(table: string): string {
+    return this.getAllCheckpoints()[table] || '';
+  }
+
+  public setCheckpoint(table: string, checkpoint: string): void {
+    if (typeof window === 'undefined' || !checkpoint) return;
+    try {
+      const all = this.getAllCheckpoints();
+      all[table] = checkpoint;
+      localStorage.setItem(SyncEngine.CHECKPOINT_KEY, JSON.stringify(all));
+      supabaseTelemetry.recordTableCheckpoint(table, checkpoint);
+    } catch {}
+  }
+
+  public resetCheckpoints(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      localStorage.removeItem(SyncEngine.CHECKPOINT_KEY);
+      supabaseTelemetry.addHistory('sync', undefined, 'All table sync checkpoints reset (next pull will bootstrap)');
+    } catch {}
   }
 
   public destroy(): void {
@@ -466,6 +524,9 @@ class SyncEngine {
 
   private setupSupabaseRealtimeSubscription(forceReconnect = false) {
     if (!isSupabaseConfigured || !supabase) return;
+    if (supabaseTelemetry.shouldAllowEssentialOnly() && supabaseTelemetry.getConfig().nonEssentialPaused) {
+      return;
+    }
 
     if (this.realTimeChannel) {
       if (!forceReconnect) return;
@@ -476,14 +537,21 @@ class SyncEngine {
     }
 
     try {
-      devLog('[SyncEngine] Subscribing to Supabase Realtime Data Channels...');
+      devLog('[SyncEngine] Subscribing to Supabase Realtime Data Channels (priority tables)...');
       // Use a single deterministic channel name to prevent duplicate subscriptions
       const channel = supabase.channel('deuce-public-realtime');
 
-      // Only subscribe to core tables physically present in Supabase
+      // Priority operational tables requiring immediate multi-terminal updates.
+      // Static/low-frequency/historical tables (payments, food_orders, notifications,
+      // users, food_vendors, menu_items, inventory) use incremental/on-demand sync to cut egress & logs.
       const tablesToWatch = [
-        'bookings', 'tickets', 'payments', 'food_orders',
-        'inventory', 'menu_items', 'activities', 'food_vendors', 'users'
+        'online_bookings',
+        'slot_capacities',
+        'bookings',
+        'tickets',
+        'activities',
+        'combo_packs',
+        'combo_redemptions'
       ];
 
       for (const t of tablesToWatch) {
@@ -501,13 +569,14 @@ class SyncEngine {
         if (status === 'SUBSCRIBED') {
           devLog('[SyncEngine Realtime Stream]: CONNECTED & ACTIVE');
           this.isRealtimeActive = true;
+          supabaseTelemetry.addHistory('realtime', undefined, `Subscribed to ${tablesToWatch.length} priority realtime tables`);
         } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
           this.isRealtimeActive = false;
         }
         this.broadcastStatus('idle');
       });
     } catch (err) {
-      console.error('[SyncEngine] Supabase Realtime connection failed:', err);
+      supabaseTelemetry.logErrorRateLimited('realtime:connect', String(err));
     }
   }
 
@@ -659,6 +728,17 @@ class SyncEngine {
     }
   }
 
+  public async getQueueStats(): Promise<{ pending: number; failed: number; total: number }> {
+    try {
+      const items = await db.syncQueue.where('status').anyOf(['pending', 'failed']).toArray();
+      const pending = items.filter(i => i.status === 'pending').length;
+      const failed = items.filter(i => i.status === 'failed').length;
+      return { pending, failed, total: items.length };
+    } catch {
+      return { pending: 0, failed: 0, total: 0 };
+    }
+  }
+
   private async checkAndAutoRetry() {
     if (this.isSyncing) return;
     try {
@@ -768,123 +848,167 @@ class SyncEngine {
         console.warn('[SyncEngine] Backend /api/sync/batch not reachable or failed:', err);
       }
 
-      // 2. Supabase Sync (if configured)
+      // 2. Supabase Sync (if configured & not quota-restricted)
       let supabaseSuccessCount = 0;
-      if (isSupabaseConfigured && supabase) {
+      const ESSENTIAL_TABLES = new Set(['bookings', 'tickets', 'payments', 'online_bookings', 'slot_capacities', 'combo_redemptions']);
+      if (isSupabaseConfigured && supabase && !supabaseTelemetry.isQuotaExceeded()) {
+        // Pre-clear local-only items if API batch succeeded, and group upserts by targetTable
+        const upsertGroups = new Map<string, { item: SyncQueueItem; payload: any }[]>();
+        const deleteItems: { item: SyncQueueItem; targetTable: string }[] = [];
+
         for (const item of sortedItems) {
-          try {
-            // Skip tables that have no Supabase schema equivalents (local-only tables).
-            // These are handled by the Express backend API batch above.
-            const hasSupabaseMapping = Object.prototype.hasOwnProperty.call(TABLE_MAP_TO_SUPABASE, item.table);
-            if (!hasSupabaseMapping) {
-              // This table is local-only (e.g., staffAttendance, foodStreetPurchases).
-              // If the API batch succeeded, mark it as synced so it clears from queue.
-              if (apiBatchSuccess && item.id) {
-                await db.syncQueue.update(item.id, { status: 'synced' });
-                await db.syncQueue.delete(item.id);
-                totalSynced++;
-                supabaseSuccessCount++;
-              }
-              continue;
-            }
-
-            const targetTable = TABLE_MAP_TO_SUPABASE[item.table];
-            let itemSuccess = false;
-
-            if (item.action === 'delete') {
-              if (item.payload?.id) {
-                const { error } = await supabase.from(targetTable).delete().eq('id', item.payload.id);
-                if (!error) {
-                  itemSuccess = true;
-                } else {
-                  console.warn(`[SyncEngine] Supabase delete error on ${targetTable}:`, error);
-                }
-              }
-            } else {
-              // Upsert operation: use SUPABASE_COLUMNS whitelist when defined to prevent
-              // unknown-column rejections. If no whitelist exists for this table, send full payload.
-              const targetCols = SUPABASE_COLUMNS[targetTable];
-              let payloadToUpsert = item.payload;
-              if (targetCols && Array.isArray(targetCols) && item.payload && typeof item.payload === 'object') {
-                payloadToUpsert = {};
-                for (const col of targetCols) {
-                  if (item.payload[col] !== undefined) {
-                    payloadToUpsert[col] = item.payload[col];
-                  }
-                }
-              }
-              // Ensure id is always present
-              if (!payloadToUpsert.id && item.payload?.id) {
-                payloadToUpsert.id = item.payload.id;
-              }
-
-              let { error } = await supabase.from(targetTable).upsert([payloadToUpsert], { onConflict: 'id' });
-              if (!error) {
-                itemSuccess = true;
-              } else {
-                // If column doesn't exist in Supabase schema (PGRST204), fall back to base verified schema columns
-                if (error.code === 'PGRST204' && BASE_SUPABASE_COLUMNS[targetTable]) {
-                  console.warn(`[SyncEngine] Column mismatch on ${targetTable} (${error.message}). Retrying with base verified schema columns...`);
-                  const baseCols = BASE_SUPABASE_COLUMNS[targetTable];
-                  const fallbackPayload = { id: item.payload.id };
-                  for (const col of baseCols) {
-                    if (item.payload[col] !== undefined) {
-                      fallbackPayload[col] = item.payload[col];
-                    }
-                  }
-                  const retryRes = await supabase.from(targetTable).upsert([fallbackPayload], { onConflict: 'id' });
-                  if (!retryRes.error) {
-                    itemSuccess = true;
-                  } else {
-                    console.warn(`[SyncEngine] Supabase fallback upsert error on ${targetTable}:`, retryRes.error);
-                  }
-                } else if (error.code === 'PGRST205') {
-                  // Table doesn't exist in Supabase schema cache (e.g. karts/sessions before migration)
-                  console.warn(`[SyncEngine] Table '${targetTable}' does not exist in Supabase schema. Synced locally via Dexie and Express API.`);
-                  itemSuccess = true;
-                } else {
-                  console.warn(`[SyncEngine] Supabase upsert error on ${targetTable}:`, error);
-                  if (apiBatchSuccess) {
-                    itemSuccess = true;
-                  }
-                }
-              }
-            }
-
-            if (itemSuccess) {
+          const hasSupabaseMapping = Object.prototype.hasOwnProperty.call(TABLE_MAP_TO_SUPABASE, item.table);
+          if (!hasSupabaseMapping) {
+            if (apiBatchSuccess && item.id) {
+              await db.syncQueue.update(item.id, { status: 'synced' });
+              await db.syncQueue.delete(item.id);
+              totalSynced++;
               supabaseSuccessCount++;
-              if (item.id) {
-                this.nextRetryAtMap.delete(item.id);
-                await db.syncQueue.update(item.id, { status: 'synced' });
-                await db.syncQueue.delete(item.id);
-                totalSynced++;
+            }
+            continue;
+          }
+
+          const targetTable = TABLE_MAP_TO_SUPABASE[item.table];
+          if (supabaseTelemetry.shouldAllowEssentialOnly() && !ESSENTIAL_TABLES.has(targetTable)) {
+            continue; // Defer non-essential sync safely in queue
+          }
+
+          if (item.action === 'delete') {
+            deleteItems.push({ item, targetTable });
+          } else {
+            const targetCols = SUPABASE_COLUMNS[targetTable];
+            let payloadToUpsert = item.payload;
+            if (targetCols && Array.isArray(targetCols) && item.payload && typeof item.payload === 'object') {
+              payloadToUpsert = {};
+              for (const col of targetCols) {
+                if (item.payload[col] !== undefined) {
+                  payloadToUpsert[col] = item.payload[col];
+                }
               }
-            } else if (!apiBatchSuccess) {
-              if (item.id) {
-                const nextCount = (item.retryCount || 0) + 1;
-                const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
-                this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
-                await db.syncQueue.update(item.id, {
-                  status: 'failed',
-                  retryCount: nextCount,
-                  error: nextCount >= MAX_SYNC_RETRIES
-                    ? 'Max retries reached — paused until manual sync'
-                    : 'Supabase upsert rejected or failed'
+            }
+            if (!payloadToUpsert.id && item.payload?.id) {
+              payloadToUpsert.id = item.payload.id;
+            }
+            if (!upsertGroups.has(targetTable)) {
+              upsertGroups.set(targetTable, []);
+            }
+            upsertGroups.get(targetTable)!.push({ item, payload: payloadToUpsert });
+          }
+        }
+
+        // Process batched upserts (chunks of 50) per table in dependency order
+        for (const [targetTable, entries] of upsertGroups.entries()) {
+          for (let i = 0; i < entries.length; i += 50) {
+            const chunk = entries.slice(i, i + 50);
+            const payloads = chunk.map(c => c.payload);
+            let chunkSuccess = false;
+
+            try {
+              const { error } = await supabase.from(targetTable).upsert(payloads, { onConflict: 'id' });
+              if (!error) {
+                chunkSuccess = true;
+                supabaseTelemetry.recordWrite(targetTable, payloads.length, estimateJsonBytes(payloads));
+              } else if (supabaseTelemetry.checkAndHandleQuotaError(error)) {
+                // Quota exceeded: preserve all pending items without marking failed
+                break;
+              } else if (error.code === 'PGRST204' && BASE_SUPABASE_COLUMNS[targetTable]) {
+                const baseCols = BASE_SUPABASE_COLUMNS[targetTable];
+                const fallbackPayloads = chunk.map(({ item }) => {
+                  const fb: any = { id: item.payload?.id };
+                  for (const col of baseCols) {
+                    if (item.payload?.[col] !== undefined) fb[col] = item.payload[col];
+                  }
+                  return fb;
                 });
+                const retryRes = await supabase.from(targetTable).upsert(fallbackPayloads, { onConflict: 'id' });
+                if (!retryRes.error) {
+                  chunkSuccess = true;
+                  supabaseTelemetry.recordWrite(targetTable, fallbackPayloads.length, estimateJsonBytes(fallbackPayloads));
+                } else {
+                  supabaseTelemetry.recordTableError(targetTable, retryRes.error.message || String(retryRes.error));
+                }
+              } else if (error.code === 'PGRST205') {
+                chunkSuccess = true; // Table not migrated yet, synced locally
+              } else {
+                supabaseTelemetry.recordTableError(targetTable, error.message || String(error));
+                if (apiBatchSuccess) chunkSuccess = true;
+              }
+            } catch (chunkErr: any) {
+              supabaseTelemetry.recordTableError(targetTable, chunkErr?.message || String(chunkErr));
+            }
+
+            if (chunkSuccess) {
+              for (const { item } of chunk) {
+                supabaseSuccessCount++;
+                if (item.id) {
+                  this.nextRetryAtMap.delete(item.id);
+                  await db.syncQueue.update(item.id, { status: 'synced' });
+                  await db.syncQueue.delete(item.id);
+                  totalSynced++;
+                }
+              }
+            } else if (!apiBatchSuccess && !supabaseTelemetry.isQuotaExceeded()) {
+              for (const { item } of chunk) {
+                if (item.id) {
+                  const nextCount = (item.retryCount || 0) + 1;
+                  const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
+                  this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
+                  await db.syncQueue.update(item.id, {
+                    status: 'failed',
+                    retryCount: nextCount,
+                    error: nextCount >= MAX_SYNC_RETRIES
+                      ? 'Max retries reached — paused until manual sync'
+                      : 'Supabase batch upsert failed'
+                  });
+                }
               }
             }
-          } catch (itemErr: any) {
-            console.warn(`[SyncEngine] Supabase item sync exception (${item.table}):`, itemErr);
-            if (!apiBatchSuccess && item.id) {
-              const nextCount = (item.retryCount || 0) + 1;
-              const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
-              this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
-              await db.syncQueue.update(item.id, {
-                status: 'failed',
-                retryCount: nextCount,
-                error: itemErr?.message || String(itemErr)
-              });
+          }
+        }
+
+        // Process deletes (and record tombstones if available)
+        for (const { item, targetTable } of deleteItems) {
+          let delSuccess = false;
+          try {
+            if (item.payload?.id) {
+              const { error } = await supabase.from(targetTable).delete().eq('id', item.payload.id);
+              if (!error) {
+                delSuccess = true;
+                supabaseTelemetry.recordWrite(targetTable, 1, 128);
+                // Best-effort tombstone insert for cross-terminal deletion sync
+                Promise.resolve(
+                  supabase.from('sync_tombstones').upsert({
+                    id: `${targetTable}:${item.payload.id}`,
+                    table_name: targetTable,
+                    record_id: String(item.payload.id),
+                    deleted_at: new Date().toISOString()
+                  }, { onConflict: 'id' })
+                ).catch(() => {});
+              } else if (!supabaseTelemetry.checkAndHandleQuotaError(error)) {
+                supabaseTelemetry.recordTableError(targetTable, error.message || String(error));
+              }
             }
+          } catch (delErr: any) {
+            supabaseTelemetry.recordTableError(targetTable, delErr?.message || String(delErr));
+          }
+
+          if (delSuccess) {
+            supabaseSuccessCount++;
+            if (item.id) {
+              this.nextRetryAtMap.delete(item.id);
+              await db.syncQueue.update(item.id, { status: 'synced' });
+              await db.syncQueue.delete(item.id);
+              totalSynced++;
+            }
+          } else if (!apiBatchSuccess && !supabaseTelemetry.isQuotaExceeded() && item.id) {
+            const nextCount = (item.retryCount || 0) + 1;
+            const backoffMs = Math.min(15_000 * Math.pow(2, nextCount), 300_000);
+            this.nextRetryAtMap.set(item.id, Date.now() + backoffMs);
+            await db.syncQueue.update(item.id, {
+              status: 'failed',
+              retryCount: nextCount,
+              error: 'Supabase delete failed'
+            });
           }
         }
       }

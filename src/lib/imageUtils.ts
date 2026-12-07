@@ -1,8 +1,11 @@
 /**
  * Compresses an uploaded image file using HTML5 Canvas.
- * Reduces raw 5-15MB photos down to ~30-60KB JPEGs so they fit
- * safely in localStorage and backend payload limits.
+ * Prefers WebP for ~30% smaller payloads with automatic JPEG fallback.
+ * Reduces raw 5-15MB photos down to ~20-50KB so they fit
+ * safely in localStorage, IndexedDB, and storage buckets.
  */
+export { uploadAndCacheImage } from './imageCache';
+
 export const compressImageFile = (
   file: File, 
   maxWidth = 1000, 
@@ -43,7 +46,8 @@ export const compressImageFile = (
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', quality));
+          const webp = canvas.toDataURL('image/webp', quality);
+          resolve(webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', quality));
         } else {
           resolve(src);
         }

@@ -3,7 +3,8 @@ import { checkSlotAvailability, createSlotHold, confirmBookingWithPayment, valid
 import {
   sqliteSaveTicket, sqliteGetTickets, sqliteUpsertDailySummary, sqliteGetDailySummaries,
   sqliteCacheOnlineBookings, sqliteCheckInOnlineBookingOffline, sqliteGetPendingSyncItems,
-  sqliteMarkQueueItemDone, sqliteGetStats, sqliteUpsertActivityAbstracts, sqliteGetActivityAbstracts
+  sqliteMarkQueueItemDone, sqliteGetStats, sqliteUpsertActivityAbstracts, sqliteGetActivityAbstracts,
+  sqliteRedeemComboAtomic, sqliteListBackups, sqliteCreateVerifiedBackup, sqliteRestoreBackup, getBackupFilePath
 } from './sqliteDb.js';
 import cors from 'cors';
 import Razorpay from 'razorpay';
@@ -1101,6 +1102,46 @@ app.get('/api/abstract-sales', (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: String(err) });
   }
+});
+
+// ─── ATOMIC COMBO REDEMPTION ──────────────────────────────────────────────────
+app.post('/api/combo-redemptions/atomic', (req, res) => {
+  const result = sqliteRedeemComboAtomic(req.body);
+  if (!result.success) {
+    const status = result.code === 'OVER_REDEMPTION' || result.code === 'DUPLICATE_REDEMPTION' ? 409 : 400;
+    return res.status(status).json(result);
+  }
+  res.json(result);
+});
+
+// ─── SQLITE BACKUP & RECOVERY ENDPOINTS ───────────────────────────────────────
+app.get('/api/sqlite/stats', (req, res) => {
+  try {
+    res.json({ success: true, ...sqliteGetStats() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.get('/api/backups', (req, res) => {
+  res.json(sqliteListBackups());
+});
+
+app.post('/api/backups/create', (req, res) => {
+  const result = sqliteCreateVerifiedBackup();
+  res.status(result.success ? 200 : 500).json(result);
+});
+
+app.post('/api/backups/restore', (req, res) => {
+  const { filename } = req.body || {};
+  const result = sqliteRestoreBackup(filename);
+  res.status(result.success ? 200 : 400).json(result);
+});
+
+app.get('/api/backups/download/:filename', (req, res) => {
+  const filePath = getBackupFilePath(req.params.filename);
+  if (!filePath) return res.status(404).json({ success: false, message: 'Backup not found' });
+  res.download(filePath);
 });
 
 if (fs.existsSync(distPath)) {

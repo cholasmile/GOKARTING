@@ -650,3 +650,240 @@ export function sqliteGetActivityAbstracts(startDate, endDate) {
   query += ' ORDER BY business_date DESC, total_net_sales DESC';
   return d.prepare(query).all(...params);
 }
+
+/**
+ * Ensures combo_redemptions table exists in SQLite for atomic cross-counter redemption.
+ */
+function ensureComboTables(d) {
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS combo_redemptions (
+      id TEXT PRIMARY KEY,
+      combo_pack_id TEXT NOT NULL,
+      combo_pack_name TEXT,
+      booking_id TEXT,
+      ticket_id TEXT NOT NULL,
+      activity_id TEXT NOT NULL,
+      activity_name TEXT,
+      redeemed_quantity INTEGER NOT NULL DEFAULT 1,
+      remaining_quantity INTEGER NOT NULL DEFAULT 0,
+      redeemed_by TEXT,
+      terminal_id TEXT,
+      redeemed_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_combo_redemptions_ticket_act
+      ON combo_redemptions (ticket_id, activity_id);
+  `);
+}
+
+/**
+ * Authoritative atomic combo redemption using SQLite BEGIN IMMEDIATE transaction.
+ * Prevents duplicate redemption and over-redemption across concurrent counters.
+ */
+export function sqliteRedeemComboAtomic(payload) {
+  const d = initSqliteDb();
+  ensureComboTables(d);
+
+  const {
+    id,
+    comboPackId,
+    comboPackName = '',
+    bookingId = '',
+    ticketId,
+    activityId,
+    activityName = '',
+    redeemedQuantity = 1,
+    allowedQuantity = 1,
+    redeemedBy = 'staff',
+    terminalId = 'counter-1'
+  } = payload || {};
+
+  if (!ticketId || !activityId) {
+    return { success: false, code: 'INVALID_INPUT', message: 'ticketId and activityId are required.' };
+  }
+
+  const qtyToRedeem = Math.max(1, Number(redeemedQuantity) || 1);
+  const maxAllowed = Math.max(1, Number(allowedQuantity) || 1);
+
+  try {
+    d.exec('BEGIN IMMEDIATE;');
+    if (id) {
+      const dup = d.prepare('SELECT id FROM combo_redemptions WHERE id = ?').get(id);
+      if (dup) {
+        d.exec('ROLLBACK;');
+        return { success: false, code: 'DUPLICATE_REDEMPTION', message: 'This redemption ID was already processed.' };
+      }
+    }
+
+    const row = d.prepare(
+      'SELECT COALESCE(SUM(redeemed_quantity), 0) AS total_redeemed FROM combo_redemptions WHERE ticket_id = ? AND activity_id = ?'
+    ).get(ticketId, activityId);
+
+    const alreadyRedeemed = Number(row?.total_redeemed) || 0;
+    if (alreadyRedeemed + qtyToRedeem > maxAllowed) {
+      d.exec('ROLLBACK;');
+      return {
+        success: false,
+        code: 'OVER_REDEMPTION',
+        alreadyRedeemed,
+        remainingQuantity: Math.max(0, maxAllowed - alreadyRedeemed),
+        message: `Over-redemption blocked: ${alreadyRedeemed}/${maxAllowed} already redeemed for ${activityName || activityId}.`
+      };
+    }
+
+    const remainingQuantity = Math.max(0, maxAllowed - (alreadyRedeemed + qtyToRedeem));
+    const redemptionId = id || `crem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const redeemedAt = new Date().toISOString();
+
+    d.prepare(`
+      INSERT INTO combo_redemptions (
+        id, combo_pack_id, combo_pack_name, booking_id, ticket_id,
+        activity_id, activity_name, redeemed_quantity, remaining_quantity,
+        redeemed_by, terminal_id, redeemed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      redemptionId,
+      comboPackId || '',
+      comboPackName,
+      bookingId,
+      ticketId,
+      activityId,
+      activityName,
+      qtyToRedeem,
+      remainingQuantity,
+      redeemedBy,
+      terminalId,
+      redeemedAt
+    );
+
+    d.exec('COMMIT;');
+    return {
+      success: true,
+      redemption: {
+        id: redemptionId,
+        comboPackId: comboPackId || '',
+        comboPackName,
+        bookingId,
+        ticketId,
+        activityId,
+        activityName,
+        redeemedQuantity: qtyToRedeem,
+        remainingQuantity,
+        redeemedBy,
+        terminalId,
+        redeemedAt
+      }
+    };
+  } catch (err) {
+    try { d.exec('ROLLBACK;'); } catch {}
+    return { success: false, code: 'DB_ERROR', message: String(err) };
+  }
+}
+
+/**
+ * List available SQLite backups with size and timestamps.
+ */
+export function sqliteListBackups() {
+  initSqliteDb();
+  try {
+    const files = fs.readdirSync(activeBackupDir)
+      .filter(f => f.startsWith('deuce_backup_') && f.endsWith('.sqlite'))
+      .sort()
+      .reverse();
+
+    const backups = files.map(filename => {
+      const fullPath = path.join(activeBackupDir, filename);
+      const stat = fs.statSync(fullPath);
+      return {
+        filename,
+        sizeBytes: stat.size,
+        sizeKb: (stat.size / 1024).toFixed(1),
+        createdAt: stat.mtime.toISOString()
+      };
+    });
+
+    return {
+      success: true,
+      backupDir: activeBackupDir,
+      lastBackupAt: backups[0]?.createdAt || null,
+      backups
+    };
+  } catch (err) {
+    return { success: false, backups: [], error: String(err) };
+  }
+}
+
+/**
+ * Create a manual SQLite backup and verify database integrity.
+ */
+export function sqliteCreateVerifiedBackup() {
+  const d = initSqliteDb();
+  try {
+    // Flush WAL into main DB file before copying
+    try { d.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}
+    const integrity = d.prepare('PRAGMA integrity_check;').get();
+    const isOk = integrity && Object.values(integrity)[0] === 'ok';
+    if (!isOk) {
+      return { success: false, message: 'SQLite integrity_check failed before backup.' };
+    }
+    const backupPath = createStartupBackup();
+    if (!backupPath) {
+      return { success: false, message: 'Failed to create backup file (DB may be empty).' };
+    }
+    const stat = fs.statSync(backupPath);
+    return {
+      success: true,
+      filename: path.basename(backupPath),
+      sizeBytes: stat.size,
+      verified: true,
+      createdAt: new Date().toISOString()
+    };
+  } catch (err) {
+    return { success: false, message: String(err) };
+  }
+}
+
+/**
+ * Restore SQLite database from a named backup file (creates a pre-restore safety backup first).
+ */
+export function sqliteRestoreBackup(filename) {
+  initSqliteDb();
+  if (!filename || !/^deuce_backup_[A-Za-z0-9_]+\.sqlite$/.test(filename)) {
+    return { success: false, message: 'Invalid backup filename.' };
+  }
+  const sourcePath = path.join(activeBackupDir, filename);
+  if (!fs.existsSync(sourcePath)) {
+    return { success: false, message: 'Backup file not found.' };
+  }
+
+  try {
+    // Verify backup integrity before overwriting active DB
+    const testDb = new DatabaseSync(sourcePath);
+    const check = testDb.prepare('PRAGMA integrity_check;').get();
+    testDb.close();
+    if (!check || Object.values(check)[0] !== 'ok') {
+      return { success: false, message: 'Backup file failed integrity verification.' };
+    }
+
+    // Create safety backup of current state before restoring
+    createStartupBackup();
+
+    if (db) {
+      try { db.close(); } catch {}
+      db = null;
+    }
+
+    fs.copyFileSync(sourcePath, activeDbPath);
+    // Re-initialize connection
+    initSqliteDb();
+    return { success: true, restoredFrom: filename, restoredAt: new Date().toISOString() };
+  } catch (err) {
+    return { success: false, message: String(err) };
+  }
+}
+
+export function getBackupFilePath(filename) {
+  initSqliteDb();
+  if (!filename || !/^deuce_backup_[A-Za-z0-9_]+\.sqlite$/.test(filename)) return null;
+  const fullPath = path.join(activeBackupDir, filename);
+  return fs.existsSync(fullPath) ? fullPath : null;
+}

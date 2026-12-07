@@ -1,4 +1,5 @@
 import { supabase, isSupabaseConfigured } from './supabase';
+import { supabaseTelemetry, estimateJsonBytes } from './supabaseTelemetry';
 
 const IS_DEV = typeof import.meta !== 'undefined' && Boolean((import.meta as any).env?.DEV);
 
@@ -7,6 +8,9 @@ export const devLog = (...args: any[]) => {
     console.log(...args);
   }
 };
+
+// In-flight request deduplication map (prevents duplicate concurrent queries)
+const inFlightRequests = new Map<string, Promise<any>>();
 
 /**
  * Explicit column projections replacing unbounded select('*') queries.
@@ -32,6 +36,10 @@ export const TABLE_SELECT_COLUMNS: Record<string, string> = {
   notifications: 'id,recipient,title,body,channel,sentAt,read',
   daily_sales_summary:
     'id,business_date,computer_id,total_tickets,single_kart_tickets,double_kart_tickets,silver_package_tickets,golden_package_tickets,total_gokart_sales,air_rifle_sales,horse_riding_sales,car_simulator_sales,moto_simulation_sales,cash_total,upi_total,card_total,total_sales,last_synced_at',
+  combo_packs:
+    'id,name,description,price,originalPrice,image,isActive,validityDays,entitlements,updatedAt',
+  combo_redemptions:
+    'id,comboPackId,comboPackName,bookingId,ticketId,customerName,customerPhone,activityId,activityName,redeemedQuantity,remainingQuantity,redeemedBy,terminalId,redeemedAt,updatedAt',
 };
 
 /**
@@ -52,6 +60,10 @@ export const BASE_SELECT_COLUMNS: Record<string, string> = {
   notifications: 'id,recipient,title,body,channel,sentAt',
   daily_sales_summary:
     'id,business_date,computer_id,total_tickets,single_kart_tickets,double_kart_tickets,silver_package_tickets,golden_package_tickets,total_gokart_sales,air_rifle_sales,horse_riding_sales,car_simulator_sales,moto_simulation_sales,cash_total,upi_total,card_total,total_sales,last_synced_at',
+  combo_packs:
+    'id,name,description,price,originalPrice,image,isActive,validityDays,entitlements,updatedAt',
+  combo_redemptions:
+    'id,comboPackId,comboPackName,bookingId,ticketId,customerName,customerPhone,activityId,activityName,redeemedQuantity,remainingQuantity,redeemedBy,terminalId,redeemedAt,updatedAt',
 };
 
 // ── TTL Cache with Explicit Invalidation ─────────────────────────────────────
@@ -138,6 +150,8 @@ export async function safeSelect<T = any>(
     startDate?: string;
     endDate?: string;
     orderBy?: { column: string; ascending?: boolean };
+    isEssential?: boolean;
+    customColumns?: string;
   }
 ): Promise<{ data: T[] | null; error: any; fromCache: boolean }> {
   if (!isSupabaseConfigured || !supabase) {
@@ -148,48 +162,75 @@ export async function safeSelect<T = any>(
   if (cacheKey) {
     const cached = queryCache.get<T[]>(cacheKey);
     if (cached !== null) {
+      supabaseTelemetry.recordCacheHit();
       return { data: cached, error: null, fromCache: true };
     }
   }
 
-  const runQuery = async (cols: string) => {
-    let q = supabase!.from(table).select(cols);
-    if (options?.dateColumn && options?.startDate) {
-      q = q.gte(options.dateColumn, options.startDate);
-    }
-    if (options?.dateColumn && options?.endDate) {
-      // If endDate is YYYY-MM-DD and column is ISO timestamp, include the entire end day
-      const endVal =
-        options.endDate.length === 10 &&
-        (options.dateColumn === 'timestamp' || options.dateColumn === 'createdAt')
-          ? `${options.endDate}T23:59:59.999Z`
-          : options.endDate;
-      q = q.lte(options.dateColumn, endVal);
-    }
-    if (options?.orderBy) {
-      q = q.order(options.orderBy.column, { ascending: options.orderBy.ascending ?? false });
-    }
-    if (options?.limit && options.limit > 0) {
-      q = q.limit(options.limit);
-    }
-    return q;
-  };
-
-  const primaryCols = TABLE_SELECT_COLUMNS[table] || '*';
-  let { data, error } = await runQuery(primaryCols);
-
-  // Fallback to guaranteed base columns if an optional migrated column is absent
-  if (error && (error.code === '42703' || error.code === 'PGRST204') && BASE_SELECT_COLUMNS[table]) {
-    const fallbackRes = await runQuery(BASE_SELECT_COLUMNS[table]);
-    data = fallbackRes.data;
-    error = fallbackRes.error;
+  if (!options?.isEssential && !supabaseTelemetry.shouldAllowBackgroundDownload()) {
+    return { data: null, error: null, fromCache: false };
   }
 
-  if (!error && data && cacheKey && options?.ttlMs) {
-    queryCache.set(cacheKey, data, options.ttlMs, table);
+  const dedupKey = cacheKey || `select:${table}:${options?.dateColumn || ''}:${options?.startDate || ''}:${options?.endDate || ''}:${options?.limit || 0}`;
+  const existingFlight = inFlightRequests.get(dedupKey);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  return { data: (data as T[]) || null, error, fromCache: false };
+  supabaseTelemetry.recordCacheMiss();
+
+  const flightPromise = (async () => {
+    try {
+      const runQuery = async (cols: string) => {
+        let q = supabase!.from(table).select(cols);
+        if (options?.dateColumn && options?.startDate) {
+          q = q.gte(options.dateColumn, options.startDate);
+        }
+        if (options?.dateColumn && options?.endDate) {
+          const endVal =
+            options.endDate.length === 10 &&
+            (options.dateColumn === 'timestamp' || options.dateColumn === 'createdAt')
+              ? `${options.endDate}T23:59:59.999Z`
+              : options.endDate;
+          q = q.lte(options.dateColumn, endVal);
+        }
+        if (options?.orderBy) {
+          q = q.order(options.orderBy.column, { ascending: options.orderBy.ascending ?? false });
+        }
+        if (options?.limit && options.limit > 0) {
+          q = q.limit(options.limit);
+        }
+        return q;
+      };
+
+      const primaryCols = options?.customColumns || TABLE_SELECT_COLUMNS[table] || '*';
+      let { data, error } = await runQuery(primaryCols);
+
+      if (error && (error.code === '42703' || error.code === 'PGRST204') && BASE_SELECT_COLUMNS[table]) {
+        const fallbackRes = await runQuery(BASE_SELECT_COLUMNS[table]);
+        data = fallbackRes.data;
+        error = fallbackRes.error;
+      }
+
+      if (error) {
+        supabaseTelemetry.checkAndHandleQuotaError(error);
+        supabaseTelemetry.recordTableError(table, error.message || String(error));
+      } else {
+        const rows = (data as T[]) || [];
+        supabaseTelemetry.recordRead(table, rows.length, estimateJsonBytes(rows));
+        if (cacheKey && options?.ttlMs) {
+          queryCache.set(cacheKey, rows, options.ttlMs, table);
+        }
+      }
+
+      return { data: (data as T[]) || null, error, fromCache: false };
+    } finally {
+      inFlightRequests.delete(dedupKey);
+    }
+  })();
+
+  inFlightRequests.set(dedupKey, flightPromise);
+  return flightPromise;
 }
 
 export interface PaginatedQueryOptions {
@@ -313,19 +354,139 @@ export async function fetchDashboardStatsRPC(
 
   const cacheKey = `rpc:dashboard_stats:${startDate}:${endDate}`;
   const cached = queryCache.get<DashboardStatsRPC>(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const { data, error } = await supabase.rpc('get_dashboard_stats', {
-      p_start_date: startDate,
-      p_end_date: endDate,
-    });
-    if (error || !data) return null;
-    const row = Array.isArray(data) ? data[0] : data;
-    if (!row) return null;
-    queryCache.set(cacheKey, row as DashboardStatsRPC, CACHE_TTL.SUMMARY, 'payments');
-    return row as DashboardStatsRPC;
-  } catch {
-    return null;
+  if (cached) {
+    supabaseTelemetry.recordCacheHit();
+    return cached;
   }
+
+  const existingFlight = inFlightRequests.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  supabaseTelemetry.recordCacheMiss();
+
+  const flight = (async () => {
+    try {
+      const { data, error } = await supabase!.rpc('get_dashboard_stats', {
+        p_start_date: startDate,
+        p_end_date: endDate,
+      });
+      if (error || !data) {
+        if (error) supabaseTelemetry.checkAndHandleQuotaError(error);
+        return null;
+      }
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row) return null;
+      supabaseTelemetry.recordRpc('get_dashboard_stats', estimateJsonBytes(row));
+      queryCache.set(cacheKey, row as DashboardStatsRPC, CACHE_TTL.SUMMARY, 'payments');
+      return row as DashboardStatsRPC;
+    } catch {
+      return null;
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightRequests.set(cacheKey, flight);
+  return flight;
+}
+
+export interface IncrementalFetchResult<T> {
+  data: T[];
+  nextCheckpoint: string;
+  hasMore: boolean;
+  error: any;
+}
+
+/**
+ * Fetches only records created/updated since `sinceTimestamp` using deterministic
+ * `(updatedAt, id)` ordering and pagination. Falls back gracefully if `updatedAt`
+ * column is missing in an unmigrated table.
+ */
+export async function fetchIncrementalTable<T = any>(
+  table: string,
+  sinceCheckpoint: string,
+  options?: {
+    pageSize?: number;
+    maxPages?: number;
+    isEssential?: boolean;
+    timestampColumn?: string;
+  }
+): Promise<IncrementalFetchResult<T>> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { data: [], nextCheckpoint: sinceCheckpoint, hasMore: false, error: null };
+  }
+
+  if (!options?.isEssential && !supabaseTelemetry.shouldAllowBackgroundDownload()) {
+    return { data: [], nextCheckpoint: sinceCheckpoint, hasMore: false, error: null };
+  }
+
+  const pageSize = Math.min(200, Math.max(25, options?.pageSize || 100));
+  const maxPages = options?.maxPages || 5;
+  const tsCol = options?.timestampColumn || 'updatedAt';
+  const dedupKey = `inc:${table}:${sinceCheckpoint}:${tsCol}`;
+
+  const existing = inFlightRequests.get(dedupKey);
+  if (existing) return existing;
+
+  const flight = (async (): Promise<IncrementalFetchResult<T>> => {
+    try {
+      const cols = TABLE_SELECT_COLUMNS[table] || '*';
+      const allRows: T[] = [];
+      let page = 0;
+      let hasMore = false;
+      let lastError: any = null;
+
+      while (page < maxPages) {
+        const from = page * pageSize;
+        const to = from + pageSize - 1;
+
+        let q = supabase!
+          .from(table)
+          .select(cols)
+          .order(tsCol, { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (sinceCheckpoint) {
+          q = q.gte(tsCol, sinceCheckpoint);
+        }
+
+        const { data, error } = await q;
+        if (error) {
+          lastError = error;
+          supabaseTelemetry.checkAndHandleQuotaError(error);
+          if (error.code !== '42703' && error.code !== 'PGRST204' && error.code !== 'PGRST205') {
+            supabaseTelemetry.recordTableError(table, error.message || String(error));
+          }
+          break;
+        }
+
+        const rows = (data as T[]) || [];
+        allRows.push(...rows);
+        supabaseTelemetry.recordRead(table, rows.length, estimateJsonBytes(rows));
+
+        if (rows.length < pageSize) {
+          hasMore = false;
+          break;
+        }
+        hasMore = true;
+        page++;
+      }
+
+      let nextCheckpoint = sinceCheckpoint;
+      for (const r of allRows as any[]) {
+        const val = r?.[tsCol];
+        if (val && (!nextCheckpoint || String(val) > nextCheckpoint)) {
+          nextCheckpoint = String(val);
+        }
+      }
+
+      return { data: allRows, nextCheckpoint, hasMore, error: lastError };
+    } finally {
+      inFlightRequests.delete(dedupKey);
+    }
+  })();
+
+  inFlightRequests.set(dedupKey, flight);
+  return flight;
 }
