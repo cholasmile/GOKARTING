@@ -4,6 +4,9 @@ import {
   sqliteSaveTicket, sqliteGetTickets, sqliteUpsertDailySummary, sqliteGetDailySummaries,
   sqliteCacheOnlineBookings, sqliteCheckInOnlineBookingOffline, sqliteGetPendingSyncItems,
   sqliteMarkQueueItemDone, sqliteGetStats, sqliteUpsertActivityAbstracts, sqliteGetActivityAbstracts,
+  sqliteUpsertTerminalAbstracts, sqliteGetTerminalAbstracts,
+  sqliteGetTerminalConfig, sqliteSaveTerminalConfig, sqliteAllocateInvoiceNumber,
+  sqliteReconcileInvoiceSequence, sqliteUpdateTerminalSyncStatus,
   sqliteRedeemComboAtomic, sqliteListBackups, sqliteCreateVerifiedBackup, sqliteRestoreBackup, getBackupFilePath
 } from './sqliteDb.js';
 import cors from 'cors';
@@ -40,6 +43,28 @@ app.use(cors());
 app.use('/api/razorpay/webhook', express.raw({ type: 'application/json' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
+// Disable public online booking & online customer checkout APIs (local counter ticketing & POS remain active)
+const DISABLED_ONLINE_BOOKING_PATHS = [
+  '/api/online-bookings',
+  '/api/bookings/availability',
+  '/api/bookings/hold',
+  '/api/bookings/confirm',
+  '/api/bookings/online',
+  '/api/razorpay/create-order',
+  '/api/razorpay/verify',
+  '/api/razorpay/webhook'
+];
+app.use((req, res, next) => {
+  if (DISABLED_ONLINE_BOOKING_PATHS.some(p => req.path === p || req.path.startsWith(`${p}/`))) {
+    return res.status(410).json({
+      success: false,
+      code: 'ONLINE_BOOKING_DISABLED',
+      message: 'Online booking and public online checkout have been disabled.'
+    });
+  }
+  next();
+});
 
 const distPath = path.join(__dirname, '..', 'dist');
 if (fs.existsSync(distPath)) {
@@ -1061,14 +1086,62 @@ const getKolkataThreeMonthsAgoStr = () => {
   return new Date(Date.UTC(y, m - 1 - 3, d)).toISOString().slice(0, 10);
 };
 
+// ─── TERMINAL CONFIGURATION & ATOMIC INVOICE SEQUENCE API ─────────────────────
+app.get('/api/terminal/config', (req, res) => {
+  try {
+    res.json({ success: true, config: sqliteGetTerminalConfig() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.post('/api/terminal/config', (req, res) => {
+  try {
+    const result = sqliteSaveTerminalConfig(req.body || {});
+    res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.post('/api/terminal/invoice/allocate', (req, res) => {
+  try {
+    const result = sqliteAllocateInvoiceNumber(req.body || {});
+    const status = result.success ? 200 : (result.code === 'RECONCILIATION_REQUIRED' || result.code === 'RANGE_EXHAUSTED' ? 409 : 400);
+    res.status(status).json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.post('/api/terminal/invoice/reconcile', (req, res) => {
+  try {
+    const { confirmedCurrentSeq } = req.body || {};
+    const result = sqliteReconcileInvoiceSequence(confirmedCurrentSeq);
+    res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
+app.post('/api/terminal/sync-status', (req, res) => {
+  try {
+    const { lastSuccessfulSyncAt } = req.body || {};
+    res.json(sqliteUpdateTerminalSyncStatus(lastSuccessfulSyncAt));
+  } catch (err) {
+    res.status(500).json({ success: false, error: String(err) });
+  }
+});
+
 app.post('/api/abstract-sales/batch', (req, res) => {
   try {
-    const { rows } = req.body || {};
-    if (!Array.isArray(rows)) {
-      return res.status(400).json({ success: false, message: 'rows array required' });
+    const { rows, terminalRows } = req.body || {};
+    if (!Array.isArray(rows) && !Array.isArray(terminalRows)) {
+      return res.status(400).json({ success: false, message: 'rows or terminalRows array required' });
     }
-    const upserted = sqliteUpsertActivityAbstracts(rows);
-    res.json({ success: true, upserted });
+    const upserted = Array.isArray(rows) ? sqliteUpsertActivityAbstracts(rows) : 0;
+    const terminalUpserted = Array.isArray(terminalRows) ? sqliteUpsertTerminalAbstracts(terminalRows) : 0;
+    res.json({ success: true, upserted, terminalUpserted });
   } catch (err) {
     res.status(500).json({ success: false, error: String(err) });
   }
@@ -1098,7 +1171,8 @@ app.get('/api/abstract-sales', (req, res) => {
     }
 
     const rows = sqliteGetActivityAbstracts(from, to);
-    res.json({ success: true, rows, minDate, maxDate: today });
+    const terminalRows = sqliteGetTerminalAbstracts(from, to);
+    res.json({ success: true, rows, terminalRows, minDate, maxDate: today });
   } catch (err) {
     res.status(500).json({ success: false, error: String(err) });
   }

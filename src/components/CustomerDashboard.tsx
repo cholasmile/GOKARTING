@@ -416,7 +416,7 @@ export const CustomerDashboard: React.FC = () => {
               Select Your Next Thrill
             </h2>
             <p className="text-[#9CA3AF] text-sm max-w-xl mx-auto">
-              Secure dedicated slots for specialized sports activities, customize specs, and order multi-vendor street food items instantly.
+              Explore park activities, packages, pricing, and safety guidelines.
             </p>
           </div>
 
@@ -513,7 +513,7 @@ export const CustomerDashboard: React.FC = () => {
                     {/* Shine Button Animation */}
                     <div className="mt-3 relative overflow-hidden rounded-xl bg-white/10 border border-white/20 px-4 py-2 text-xs font-bold text-white text-center w-full group-hover:bg-[#14F1D9] group-hover:text-[#050816] group-hover:border-[#14F1D9] transition-all duration-300">
                       <span className="relative z-10 flex items-center justify-center gap-2">
-                        Access Terminal <ArrowRight className="w-3 h-3 group-hover:translate-x-1 transition-transform" />
+                        View Details <ArrowRight className="w-3 h-3 group-hover:translate-x-1 transition-transform" />
                       </span>
                       <div className="absolute inset-0 -translate-x-full bg-white/40 skew-x-12 group-hover:animate-[shine_1s_ease-out]"></div>
                     </div>
@@ -528,14 +528,11 @@ export const CustomerDashboard: React.FC = () => {
       {/* Anchor for scrolling to selected activity */}
       <div ref={contentRef} className="scroll-mt-24"></div>
 
-      {activeSubTab === 'act-horse-riding' && <HorseRidingActivityPage onSuccessClose={() => setActiveSubTab('history')} />}
-      {activeSubTab === 'act-air-gun' && <ShootingActivityPage onSuccessClose={() => setActiveSubTab('history')} />}
-      {activeSubTab === 'act-go-karting' && <GoKartingActivityPage onSuccessClose={() => setActiveSubTab('history')} />}
-      {/* Dynamic Activities */}
-      {!['act-horse-riding', 'act-air-gun', 'act-go-karting', 'history'].includes(activeSubTab) && (
+      {/* Selected Activity Details (Read-Only Showcase — Reservation Removed) */}
+      {activeSubTab !== 'history' && (
         <div className="p-6 md:p-8 glass-panel border border-[#14F1D9]/30 rounded-3xl space-y-6">
           {(() => {
-            const dynamicAct = activities.find(a => a.id === activeSubTab);
+            const dynamicAct = activities.find(a => a.id === activeSubTab) || activities[0];
             if (!dynamicAct) return null;
             const hasPackages = dynamicAct.packages && dynamicAct.packages.length > 0;
 
@@ -650,99 +647,6 @@ export const CustomerDashboard: React.FC = () => {
                       </ul>
                     </div>
                   )}
-                </div>
-
-                <div className="w-full lg:w-96 bg-[#0B1120] p-6 rounded-2xl border border-white/10 space-y-4">
-                  <h3 className="text-lg font-black text-white">Book Experience</h3>
-                  <form onSubmit={(e) => {
-                    setSelectedActivity(dynamicAct);
-                    executeActivityBooking(e);
-                  }} className="space-y-3">
-                    <input
-                      type="text"
-                      placeholder="Full Name"
-                      required
-                      value={customerName}
-                      onChange={e => setCustomerName(e.target.value)}
-                      className="w-full bg-[#050816] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white placeholder-[#9CA3AF] focus:border-[#14F1D9] focus:outline-none"
-                    />
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="email"
-                        placeholder="Email"
-                        required
-                        value={customerEmail}
-                        onChange={e => setCustomerEmail(e.target.value)}
-                        className="w-full bg-[#050816] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white placeholder-[#9CA3AF] focus:border-[#14F1D9] focus:outline-none"
-                      />
-                      <input
-                        type="tel"
-                        placeholder="Phone"
-                        required
-                        value={customerPhone}
-                        onChange={e => setCustomerPhone(e.target.value)}
-                        className="w-full bg-[#050816] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white placeholder-[#9CA3AF] focus:border-[#14F1D9] focus:outline-none"
-                      />
-                    </div>
-
-                    {/* Interactive Reservation Calendar */}
-                    <div className="space-y-3 pt-1">
-                      <label className="text-[10px] uppercase font-mono font-bold text-[#14F1D9] block">
-                        📅 Select Reservation Date
-                      </label>
-                      <ReservationCalendar
-                        selectedDate={bookingDate}
-                        onSelectDate={dateStr => setBookingDate(dateStr)}
-                      />
-
-                      {/* Time Slot Selection */}
-                      <div className="space-y-1.5 pt-1">
-                        <label className="text-[10px] uppercase font-mono font-bold text-[#9CA3AF] block">
-                          ⏰ Select Time Slot
-                        </label>
-                        <select
-                          value={selectedSlot}
-                          onChange={e => setSelectedSlot(e.target.value)}
-                          disabled={availableSlots.length === 0}
-                          className="w-full bg-[#050816] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:border-[#14F1D9] focus:outline-none font-mono disabled:opacity-50"
-                        >
-                          {availableSlots.length > 0 ? (
-                            availableSlots.map(slot => (
-                              <option key={slot} value={slot}>{slot}</option>
-                            ))
-                          ) : (
-                            <option value="">No slots available</option>
-                          )}
-                        </select>
-                      </div>
-
-                      {availableSlots.length === 0 && (
-                        <p className="text-red-400 text-[10px] mt-1 font-mono">No available slots for selected date. Please pick another date.</p>
-                      )}
-                    </div>
-
-                    <div className="pt-2 border-t border-white/10 flex justify-between items-center">
-                      <span className="text-xs text-[#9CA3AF]">
-                        Total
-                      </span>
-                      <span className="text-xl font-black font-mono text-[#14F1D9]">
-                        ₹{(() => {
-                          if (hasPackages) {
-                            const p = dynamicAct.packages!.find(pkg => pkg.id === selectedPackageId) || dynamicAct.packages![0];
-                            return p ? p.price * packageQuantity : 0;
-                          }
-                          return (adultCount * (dynamicAct.adultPrice || 0)) + (childCount * (dynamicAct.childPrice || 0));
-                        })()}
-                      </span>
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full py-3 font-black text-xs uppercase tracking-widest rounded-xl hover:scale-[1.02] transition-all cursor-pointer shadow-lg bg-gradient-to-r from-[#14F1D9] to-[#00B4FF] text-[#050816] shadow-[0_0_15px_rgba(20,241,217,0.3)]"
-                    >
-                      Confirm Booking
-                    </button>
-                  </form>
                 </div>
               </div>
             );

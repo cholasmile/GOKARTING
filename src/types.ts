@@ -293,6 +293,7 @@ export interface Activity {
 export interface Booking {
   id: string;
   tokenNumber?: string | number;
+  invoiceNumber?: string;
   customerName: string; customerPhone?: string;
   customerEmail: string;
   activityId: string;

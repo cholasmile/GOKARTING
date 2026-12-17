@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "concurrently \"tsx api/index.js\" \"vite --port=3000 --host=0.0.0.0\"",
     "build": "vite build",
+    "build:local": "vite build --mode local",
+    "build:online": "vite build --mode online",
     "start": "node api/index.js",
     "preview": "vite preview --port=3000 --host=0.0.0.0",
     "app:start": "node api/index.js",

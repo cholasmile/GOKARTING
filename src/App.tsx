@@ -18,6 +18,7 @@ import { CustomerMobileRaceView } from './components/karting/timingSystem/Custom
 import { CustomerTvDisplayView } from './components/karting/timingSystem/CustomerTvDisplayView';
 import { RaceTimingMaster } from './components/karting/timingSystem/RaceTimingMaster';
 import { SubAdminFinancePortal } from './components/admin/SubAdminFinancePortal';
+import { SalesAnalyticsDashboard } from './components/admin/SalesAnalyticsDashboard';
 import { INITIAL_USERS } from './data/initialData';
 import { Mail, Lock, KeyRound, LogIn } from 'lucide-react';
 
@@ -372,77 +373,181 @@ const PublicLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => 
   );
 };
 
+const isOnlineReportingBuild =
+  import.meta.env.VITE_APP_MODE === 'online' ||
+  (typeof window !== 'undefined' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1' &&
+    window.location.hostname !== '::1' &&
+    window.location.protocol !== 'file:');
+
+function OnlineReportingRoute() {
+  const { currentUser, users, setCurrentUser } = useAppContext();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+
+  const isAuthorized =
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'finance_sub_admin' ||
+    (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('deuce_reporting_auth') === '1');
+
+  if (isAuthorized) {
+    return <SalesAnalyticsDashboard standalone readOnly />;
+  }
+
+  const handleReportingLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    const reportingPass = import.meta.env.VITE_REPORTING_PASSCODE || '';
+    if (reportingPass && password === reportingPass) {
+      try { sessionStorage.setItem('deuce_reporting_auth', '1'); } catch {}
+      setErr(null);
+      window.location.reload();
+      return;
+    }
+    const matched = users.find(
+      u =>
+        u.email.toLowerCase() === email.trim().toLowerCase() &&
+        u.password === password &&
+        (u.role === 'super_admin' || u.role === 'finance_sub_admin')
+    );
+    if (matched) {
+      setCurrentUser(matched);
+      try { sessionStorage.setItem('deuce_reporting_auth', '1'); } catch {}
+      return;
+    }
+    setErr('Invalid administrator or reporting credentials.');
+  };
+
+  return (
+    <div className="min-h-screen bg-[#050816] text-white flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-[#0B1120] border border-gray-800 rounded-2xl p-6 shadow-2xl space-y-5">
+        <div className="text-center space-y-1">
+          <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#14F1D9]/15 border border-[#14F1D9]/40 mb-2">
+            <Lock className="w-6 h-6 text-[#14F1D9]" />
+          </div>
+          <h1 className="text-xl font-bold">Deuce Park — Sales Abstract Reporting</h1>
+          <p className="text-xs text-gray-400">Read-only consolidated multi-terminal sales monitor</p>
+        </div>
+        {err && (
+          <div className="bg-red-950/50 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">
+            {err}
+          </div>
+        )}
+        <form onSubmit={handleReportingLogin} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-gray-400 mb-1">Admin Email</label>
+            <input
+              type="email"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              placeholder="admin@deucepark.com"
+              className="w-full bg-[#050816] border border-gray-700 rounded-xl px-3.5 py-2.5 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-gray-400 mb-1">Password / Reporting Passcode</label>
+            <input
+              type="password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              required
+              className="w-full bg-[#050816] border border-gray-700 rounded-xl px-3.5 py-2.5 text-sm text-white"
+            />
+          </div>
+          <button
+            type="submit"
+            className="w-full bg-[#14F1D9] hover:bg-white text-black font-bold text-sm py-2.5 rounded-xl transition cursor-pointer"
+          >
+            Open Sales Abstract
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <AppProvider>
       <BrowserRouter>
-        <Routes>
-          <Route path="/" element={<PublicLayout><CustomerDashboard /></PublicLayout>} />
-          
-          <Route path="/login" element={<LoginPage />} />
-          
-          <Route path="/leaderboard/karting" element={<PublicLeaderboardScreen />} />
-          
-          {/* Go-Kart Live Timing System Public Routes */}
-          <Route path="/race/live/:id" element={<CustomerMobileRaceView />} />
-          <Route path="/race/live" element={<CustomerMobileRaceView />} />
-          <Route path="/race/display/tv" element={<CustomerTvDisplayView />} />
-          <Route path="/race/timing/*" element={<RaceTimingMaster />} />
-          
-          <Route element={<ProtectedLayout />}>
-            <Route path="/admin/*" element={
-              <ProtectedRoute allowedRoles={['super_admin']}>
-                <AdminDashboard />
-              </ProtectedRoute>
-            } />
-            <Route path="/staff/*" element={
-              <ProtectedRoute allowedRoles={['activity_staff', 'super_admin']}>
-                <ActivityStaffDashboard />
-              </ProtectedRoute>
-            } />
-            <Route path="/staff/horse-riding/*" element={
-              <ProtectedRoute allowedRoles={['horse_riding_staff', 'activity_staff', 'super_admin']}>
-                <ActivityStaffDashboard 
-                  activityIdFilter="act-horse-riding" 
-                  title="Horse Riding Staff Portal" 
-                  subtitle="Manage horse riding queue, guide assignments, rider check-ins, and safety checks"
-                />
-              </ProtectedRoute>
-            } />
-            <Route path="/staff/shooting/*" element={
-              <ProtectedRoute allowedRoles={['shooting_staff', 'activity_staff', 'super_admin']}>
-                <ActivityStaffDashboard 
-                  activityIdFilter="act-air-gun" 
-                  title="Precision Air Gun Shooting Staff Portal" 
-                  subtitle="Manage target shooting range lanes, pellet inventory, and shooter check-ins"
-                />
-              </ProtectedRoute>
-            } />
-            <Route path="/vendor/*" element={<Navigate to="/staff/ticketing" replace />} />
-            <Route path="/staff/cafe/*" element={<Navigate to="/staff/ticketing" replace />} />
-            <Route path="/staff/karting/*" element={
-              <ProtectedRoute allowedRoles={['go_karting_manager', 'go_karting_staff', 'super_admin']}>
-                <GoKartingOpsDashboard />
-              </ProtectedRoute>
-            } />
-            <Route path="/staff/ticketing/*" element={
-              <ProtectedRoute allowedRoles={['ticket_counter_staff', 'food_vendor', 'cafe_staff', 'super_admin']}>
-                <TicketingDashboard />
-              </ProtectedRoute>
-            } />
-            <Route path="/finance-portal/*" element={
-              <ProtectedRoute allowedRoles={['finance_sub_admin', 'super_admin']}>
-                <SubAdminFinancePortal />
-              </ProtectedRoute>
-            } />
-          </Route>
+        {isOnlineReportingBuild ? (
+          <Routes>
+            <Route path="/" element={<Navigate to="/abstract-sales" replace />} />
+            <Route path="/abstract-sales" element={<OnlineReportingRoute />} />
+            <Route path="*" element={<Navigate to="/abstract-sales" replace />} />
+          </Routes>
+        ) : (
+          <Routes>
+            <Route path="/" element={<PublicLayout><CustomerDashboard /></PublicLayout>} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/leaderboard/karting" element={<PublicLeaderboardScreen />} />
+            <Route path="/abstract-sales" element={<SalesAnalyticsDashboard standalone />} />
+            
+            {/* Go-Kart Live Timing System Public Routes */}
+            <Route path="/race/live/:id" element={<CustomerMobileRaceView />} />
+            <Route path="/race/live" element={<CustomerMobileRaceView />} />
+            <Route path="/race/display/tv" element={<CustomerTvDisplayView />} />
+            <Route path="/race/timing/*" element={<RaceTimingMaster />} />
+            
+            <Route element={<ProtectedLayout />}>
+              <Route path="/admin/*" element={
+                <ProtectedRoute allowedRoles={['super_admin']}>
+                  <AdminDashboard />
+                </ProtectedRoute>
+              } />
+              <Route path="/staff/*" element={
+                <ProtectedRoute allowedRoles={['activity_staff', 'super_admin']}>
+                  <ActivityStaffDashboard />
+                </ProtectedRoute>
+              } />
+              <Route path="/staff/horse-riding/*" element={
+                <ProtectedRoute allowedRoles={['horse_riding_staff', 'activity_staff', 'super_admin']}>
+                  <ActivityStaffDashboard 
+                    activityIdFilter="act-horse-riding" 
+                    title="Horse Riding Staff Portal" 
+                    subtitle="Manage horse riding queue, guide assignments, rider check-ins, and safety checks"
+                  />
+                </ProtectedRoute>
+              } />
+              <Route path="/staff/shooting/*" element={
+                <ProtectedRoute allowedRoles={['shooting_staff', 'activity_staff', 'super_admin']}>
+                  <ActivityStaffDashboard 
+                    activityIdFilter="act-air-gun" 
+                    title="Precision Air Gun Shooting Staff Portal" 
+                    subtitle="Manage target shooting range lanes, pellet inventory, and shooter check-ins"
+                  />
+                </ProtectedRoute>
+              } />
+              <Route path="/vendor/*" element={<Navigate to="/staff/ticketing" replace />} />
+              <Route path="/staff/cafe/*" element={<Navigate to="/staff/ticketing" replace />} />
+              <Route path="/staff/karting/*" element={
+                <ProtectedRoute allowedRoles={['go_karting_manager', 'go_karting_staff', 'super_admin']}>
+                  <GoKartingOpsDashboard />
+                </ProtectedRoute>
+              } />
+              <Route path="/staff/ticketing/*" element={
+                <ProtectedRoute allowedRoles={['ticket_counter_staff', 'food_vendor', 'cafe_staff', 'super_admin']}>
+                  <TicketingDashboard />
+                </ProtectedRoute>
+              } />
+              <Route path="/finance-portal/*" element={
+                <ProtectedRoute allowedRoles={['finance_sub_admin', 'super_admin']}>
+                  <SubAdminFinancePortal />
+                </ProtectedRoute>
+              } />
+            </Route>
 
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        <SyncStatusIndicator />
-        <div className="fixed top-4 right-4 z-50">
-          <PWAInstallPrompt />
-        </div>
+            <Route path="*" element={<Navigate to="/staff/ticketing" replace />} />
+          </Routes>
+        )}
+        {!isOnlineReportingBuild && <SyncStatusIndicator />}
+        {!isOnlineReportingBuild && (
+          <div className="fixed top-4 right-4 z-50">
+            <PWAInstallPrompt />
+          </div>
+        )}
       </BrowserRouter>
     </AppProvider>
   );

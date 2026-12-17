@@ -25,7 +25,7 @@ import { BulkAddMenuModal } from './BulkAddMenuModal';
 import { SalesAnalyticsDashboard } from './admin/SalesAnalyticsDashboard';
 import { DataSafetyBackupModal } from './admin/DataSafetyBackupModal';
 import { DatabaseSyncManagement } from './admin/DatabaseSyncManagement';
-import { OnlineBookingsManager } from './OnlineBookingsManager';
+import { TerminalConfigPanel } from './admin/TerminalConfigPanel';
 import { compressImageFile } from '../lib/imageUtils';
 import { INITIAL_COMBO_PACKS } from '../data/initialData';
 
@@ -150,7 +150,7 @@ export const AdminDashboard: React.FC = () => {
 
   // Active Admin Tabs
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'sales_analytics' | 'analytics' | 'combo_packs' | 'online_bookings' | 'activities' | 'activity_mgmt' | 'vendors' | 'retail_menu' | 'users' | 'reports' | 'payments' | 'pay_settings' | 'database' | 'accounts_finance'>('analytics');
+  const [activeTab, setActiveTab] = useState<'sales_analytics' | 'analytics' | 'combo_packs' | 'terminal_config' | 'activities' | 'activity_mgmt' | 'vendors' | 'retail_menu' | 'users' | 'reports' | 'payments' | 'pay_settings' | 'database' | 'accounts_finance'>('analytics');
   const [analyticsViewMode, setAnalyticsViewMode] = useState<
     'abstract' | 'breakdown_activities' | 'breakdown_cafe' | 'breakdown_expenses' | 'breakdown_payroll' | 'breakdown_payments' | 'profit_loss'
   >('abstract');
@@ -953,7 +953,7 @@ export const AdminDashboard: React.FC = () => {
       </div>
 
       <div className="flex border-b border-[#14F1D9]/20 gap-1.5 overflow-x-auto text-[#FFFFFF] pb-2">
-        {(['sales_analytics', 'analytics', 'combo_packs', 'online_bookings', 'activities', 'activity_mgmt', 'vendors', 'retail_menu', 'users', 'reports', 'payments', 'accounts_finance', 'pay_settings', 'database'] as const).map(tab => (
+        {(['sales_analytics', 'analytics', 'combo_packs', 'terminal_config', 'activities', 'activity_mgmt', 'vendors', 'retail_menu', 'users', 'reports', 'payments', 'accounts_finance', 'pay_settings', 'database'] as const).map(tab => (
           <button
             key={tab}
             id={`btn-admin-tab-${tab}`}
@@ -974,7 +974,7 @@ export const AdminDashboard: React.FC = () => {
                 </span>
               </>
             )}
-            {tab === 'online_bookings' && <Globe className="h-4 w-4 text-sky-400" />}
+            {tab === 'terminal_config' && <Terminal className="h-4 w-4 text-[#14F1D9]" />}
             {tab === 'activities' && <Award className="h-4 w-4" />}
             {tab === 'activity_mgmt' && <ImageIcon className="h-4 w-4" />}
             {tab === 'vendors' && <Coffee className="h-4 w-4" />}
@@ -987,7 +987,7 @@ export const AdminDashboard: React.FC = () => {
             {tab === 'database' && <Database className="h-4 w-4" />}
             {tab === 'sales_analytics' ? 'Sales Analytics (Consolidated)'
               : tab === 'combo_packs' ? 'Multi-Activity Combo Packs'
-              : tab === 'online_bookings' ? 'Online Bookings & Slots'
+              : tab === 'terminal_config' ? 'Terminal Config'
               : tab === 'database' ? 'Supabase & RLS'
               : tab === 'pay_settings' ? 'Pay Settings'
               : tab === 'payments' ? 'Pay Reports'
@@ -1932,10 +1932,10 @@ export const AdminDashboard: React.FC = () => {
       )}
 
       {/* ----------------------------------------------------------------- */}
-      {/* 1.8. ONLINE BOOKINGS & CENTRAL CAPACITY */}
+      {/* 1.8. TERMINAL CONFIGURATION & INVOICE SERIES */}
       {/* ----------------------------------------------------------------- */}
-      {activeTab === 'online_bookings' && (
-        <OnlineBookingsManager staffName="Super Admin" />
+      {activeTab === 'terminal_config' && (
+        <TerminalConfigPanel />
       )}
 
       {/* ----------------------------------------------------------------- */}

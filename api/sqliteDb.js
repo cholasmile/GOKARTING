@@ -220,14 +220,106 @@ export function initSqliteDb() {
     CREATE TABLE IF NOT EXISTS daily_activity_sales_summary (
       id TEXT PRIMARY KEY,
       business_date TEXT NOT NULL,
+      terminal_id TEXT NOT NULL DEFAULT 'TERM-1',
       activity_id TEXT NOT NULL,
       activity_name TEXT NOT NULL,
       sales_count INTEGER NOT NULL DEFAULT 0,
+      units_sold INTEGER NOT NULL DEFAULT 0,
       total_net_sales REAL NOT NULL DEFAULT 0,
+      revision INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT,
       last_synced_at TEXT,
       UNIQUE(business_date, activity_id)
     );
     CREATE INDEX IF NOT EXISTS idx_activity_abstract_date ON daily_activity_sales_summary(business_date);
+  `);
+
+  // Safe column upgrades for existing SQLite databases
+  const alterCols = [
+    "ALTER TABLE daily_activity_sales_summary ADD COLUMN terminal_id TEXT NOT NULL DEFAULT 'TERM-1'",
+    'ALTER TABLE daily_activity_sales_summary ADD COLUMN units_sold INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE daily_activity_sales_summary ADD COLUMN revision INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE daily_activity_sales_summary ADD COLUMN updated_at TEXT'
+  ];
+  for (const sql of alterCols) {
+    try { db.exec(sql); } catch {}
+  }
+
+  // 8. Terminal-Wise Daily Abstract Sales Summaries
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_terminal_sales_summary (
+      id TEXT PRIMARY KEY,
+      business_date TEXT NOT NULL,
+      terminal_id TEXT NOT NULL,
+      invoice_count INTEGER NOT NULL DEFAULT 0,
+      total_units INTEGER NOT NULL DEFAULT 0,
+      gross_sales REAL NOT NULL DEFAULT 0,
+      refund_amount REAL NOT NULL DEFAULT 0,
+      net_sales REAL NOT NULL DEFAULT 0,
+      cash_amount REAL NOT NULL DEFAULT 0,
+      upi_amount REAL NOT NULL DEFAULT 0,
+      card_amount REAL NOT NULL DEFAULT 0,
+      other_payment_amount REAL NOT NULL DEFAULT 0,
+      revision INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT,
+      UNIQUE(business_date, terminal_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_terminal_abstract_date ON daily_terminal_sales_summary(business_date);
+  `);
+
+  // 9. Terminal Configuration & Independent Continuous Invoice Sequence
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS terminal_config (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      terminal_id TEXT NOT NULL,
+      terminal_name TEXT NOT NULL,
+      invoice_start INTEGER NOT NULL DEFAULT 1000001,
+      invoice_end INTEGER NOT NULL DEFAULT 1999999,
+      current_invoice_seq INTEGER NOT NULL DEFAULT 1000000,
+      cloud_reporting_enabled INTEGER NOT NULL DEFAULT 1,
+      last_successful_sync_at TEXT,
+      heartbeat_interval_minutes INTEGER NOT NULL DEFAULT 5,
+      needs_seq_reconciliation INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    );
+  `);
+
+  const existingTermCfg = db.prepare('SELECT id FROM terminal_config WHERE id = 1').get();
+  if (!existingTermCfg) {
+    const defaultId = `TERM-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+    db.prepare(`
+      INSERT INTO terminal_config (
+        id, terminal_id, terminal_name, invoice_start, invoice_end,
+        current_invoice_seq, cloud_reporting_enabled, heartbeat_interval_minutes,
+        needs_seq_reconciliation, updated_at
+      ) VALUES (1, ?, ?, 1000001, 1999999, 1000000, 1, 5, 0, ?)
+    `).run(defaultId, 'Counter Terminal 1', new Date().toISOString());
+  }
+
+  // 10. Atomic Invoice Ledger & Idempotency Table (Never reused, never reset)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS invoice_ledger (
+      invoice_number INTEGER PRIMARY KEY,
+      idempotency_key TEXT UNIQUE,
+      terminal_id TEXT NOT NULL,
+      source_type TEXT,
+      source_id TEXT,
+      amount REAL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_invoice_ledger_key ON invoice_ledger(idempotency_key);
+  `);
+
+  // 11. Persistent Offline Cloud Abstract Sync Queue
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS abstract_sync_queue (
+      id TEXT PRIMARY KEY,
+      target_table TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Schedule automatic daily backup check (once every 24h)
@@ -601,27 +693,41 @@ export function sqliteUpsertActivityAbstracts(rows) {
   const d = initSqliteDb();
   const stmt = d.prepare(`
     INSERT INTO daily_activity_sales_summary (
-      id, business_date, activity_id, activity_name, sales_count, total_net_sales, last_synced_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      id, business_date, terminal_id, activity_id, activity_name,
+      sales_count, units_sold, total_net_sales, revision, updated_at, last_synced_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(business_date, activity_id) DO UPDATE SET
+      terminal_id = excluded.terminal_id,
       activity_name = excluded.activity_name,
       sales_count = excluded.sales_count,
+      units_sold = excluded.units_sold,
       total_net_sales = excluded.total_net_sales,
+      revision = CASE
+        WHEN excluded.revision >= daily_activity_sales_summary.revision THEN excluded.revision
+        ELSE daily_activity_sales_summary.revision
+      END,
+      updated_at = excluded.updated_at,
       last_synced_at = excluded.last_synced_at
   `);
 
   let count = 0;
+  const nowIso = new Date().toISOString();
   for (const r of rows) {
     if (!r || !r.business_date || !r.activity_id) continue;
-    const id = r.id || `${r.business_date}_${r.activity_id}`;
+    const termId = r.terminal_id || 'TERM-1';
+    const id = r.id || `${r.business_date}_${termId}_${r.activity_id}`;
     stmt.run(
       id,
       r.business_date,
+      termId,
       r.activity_id,
       r.activity_name || 'Activity',
       Number(r.sales_count) || 0,
+      Number(r.units_sold ?? r.sales_count) || 0,
       Number(r.total_net_sales) || 0,
-      r.last_synced_at || new Date().toISOString()
+      Number(r.revision) || 1,
+      r.updated_at || nowIso,
+      r.last_synced_at || nowIso
     );
     count++;
   }
@@ -634,7 +740,8 @@ export function sqliteUpsertActivityAbstracts(rows) {
 export function sqliteGetActivityAbstracts(startDate, endDate) {
   const d = initSqliteDb();
   let query = `
-    SELECT id, business_date, activity_id, activity_name, sales_count, total_net_sales, last_synced_at
+    SELECT id, business_date, terminal_id, activity_id, activity_name,
+           sales_count, units_sold, total_net_sales, revision, updated_at, last_synced_at
     FROM daily_activity_sales_summary
     WHERE 1=1
   `;
@@ -649,6 +756,294 @@ export function sqliteGetActivityAbstracts(startDate, endDate) {
   }
   query += ' ORDER BY business_date DESC, total_net_sales DESC';
   return d.prepare(query).all(...params);
+}
+
+/**
+ * Batch upsert terminal-wise daily abstract sales summaries in SQLite
+ */
+export function sqliteUpsertTerminalAbstracts(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const d = initSqliteDb();
+  const stmt = d.prepare(`
+    INSERT INTO daily_terminal_sales_summary (
+      id, business_date, terminal_id, invoice_count, total_units,
+      gross_sales, refund_amount, net_sales, cash_amount, upi_amount,
+      card_amount, other_payment_amount, revision, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(business_date, terminal_id) DO UPDATE SET
+      invoice_count = excluded.invoice_count,
+      total_units = excluded.total_units,
+      gross_sales = excluded.gross_sales,
+      refund_amount = excluded.refund_amount,
+      net_sales = excluded.net_sales,
+      cash_amount = excluded.cash_amount,
+      upi_amount = excluded.upi_amount,
+      card_amount = excluded.card_amount,
+      other_payment_amount = excluded.other_payment_amount,
+      revision = CASE
+        WHEN excluded.revision >= daily_terminal_sales_summary.revision THEN excluded.revision
+        ELSE daily_terminal_sales_summary.revision
+      END,
+      updated_at = excluded.updated_at
+  `);
+
+  let count = 0;
+  const nowIso = new Date().toISOString();
+  for (const r of rows) {
+    if (!r || !r.business_date || !r.terminal_id) continue;
+    const id = r.id || `${r.business_date}_${r.terminal_id}`;
+    stmt.run(
+      id,
+      r.business_date,
+      r.terminal_id,
+      Number(r.invoice_count) || 0,
+      Number(r.total_units) || 0,
+      Number(r.gross_sales) || 0,
+      Number(r.refund_amount) || 0,
+      Number(r.net_sales) || 0,
+      Number(r.cash_amount) || 0,
+      Number(r.upi_amount) || 0,
+      Number(r.card_amount) || 0,
+      Number(r.other_payment_amount) || 0,
+      Number(r.revision) || 1,
+      r.updated_at || nowIso
+    );
+    count++;
+  }
+  return count;
+}
+
+export function sqliteGetTerminalAbstracts(startDate, endDate) {
+  const d = initSqliteDb();
+  let query = `
+    SELECT id, business_date, terminal_id, invoice_count, total_units,
+           gross_sales, refund_amount, net_sales, cash_amount, upi_amount,
+           card_amount, other_payment_amount, revision, updated_at
+    FROM daily_terminal_sales_summary
+    WHERE 1=1
+  `;
+  const params = [];
+  if (startDate) {
+    query += ' AND business_date >= ?';
+    params.push(startDate);
+  }
+  if (endDate) {
+    query += ' AND business_date <= ?';
+    params.push(endDate);
+  }
+  query += ' ORDER BY business_date DESC';
+  return d.prepare(query).all(...params);
+}
+
+// ─── TERMINAL CONFIGURATION & ATOMIC INVOICE SEQUENCE ─────────────────────────
+export function sqliteGetTerminalConfig() {
+  const d = initSqliteDb();
+  const cfg = d.prepare('SELECT * FROM terminal_config WHERE id = 1').get();
+  const maxLedgerRow = d.prepare(
+    'SELECT MAX(invoice_number) as maxInv FROM invoice_ledger WHERE invoice_number BETWEEN ? AND ?'
+  ).get(cfg.invoice_start, cfg.invoice_end);
+  const remaining = Math.max(0, Number(cfg.invoice_end) - Number(cfg.current_invoice_seq));
+  return {
+    terminalId: cfg.terminal_id,
+    terminalName: cfg.terminal_name,
+    invoiceStart: Number(cfg.invoice_start),
+    invoiceEnd: Number(cfg.invoice_end),
+    currentInvoiceSeq: Number(cfg.current_invoice_seq),
+    nextInvoiceNumber: Number(cfg.current_invoice_seq) + 1,
+    remainingInvoices: remaining,
+    rangeExhausted: Number(cfg.current_invoice_seq) >= Number(cfg.invoice_end),
+    rangeWarning: remaining > 0 && remaining <= 1000,
+    cloudReportingEnabled: Boolean(cfg.cloud_reporting_enabled),
+    lastSuccessfulSyncAt: cfg.last_successful_sync_at || null,
+    heartbeatIntervalMinutes: Number(cfg.heartbeat_interval_minutes) || 5,
+    needsSeqReconciliation: Boolean(cfg.needs_seq_reconciliation),
+    maxRecordedInvoiceInRange: maxLedgerRow?.maxInv ? Number(maxLedgerRow.maxInv) : null,
+    updatedAt: cfg.updated_at
+  };
+}
+
+export function sqliteSaveTerminalConfig(patch = {}) {
+  const d = initSqliteDb();
+  const current = d.prepare('SELECT * FROM terminal_config WHERE id = 1').get();
+  const terminalId = String(patch.terminalId ?? current.terminal_id).trim();
+  const terminalName = String(patch.terminalName ?? current.terminal_name).trim();
+  const invoiceStart = Number(patch.invoiceStart ?? current.invoice_start);
+  const invoiceEnd = Number(patch.invoiceEnd ?? current.invoice_end);
+  let currentSeq = patch.currentInvoiceSeq !== undefined ? Number(patch.currentInvoiceSeq) : Number(current.current_invoice_seq);
+  const cloudEnabled = patch.cloudReportingEnabled !== undefined ? (patch.cloudReportingEnabled ? 1 : 0) : current.cloud_reporting_enabled;
+  const heartbeatMins = Math.max(1, Number(patch.heartbeatIntervalMinutes ?? current.heartbeat_interval_minutes) || 5);
+
+  if (!terminalId || !/^[A-Za-z0-9_-]{2,40}$/.test(terminalId)) {
+    return { success: false, message: 'Terminal ID must be 2-40 alphanumeric/dash/underscore characters.' };
+  }
+  if (!terminalName) {
+    return { success: false, message: 'Terminal display name is required.' };
+  }
+  if (!Number.isInteger(invoiceStart) || !Number.isInteger(invoiceEnd) || invoiceStart <= 0 || invoiceEnd <= invoiceStart) {
+    return { success: false, message: 'Invoice range must have valid positive integers with Start < End.' };
+  }
+
+  // Ensure currentSeq stays at or above the highest already-issued invoice in this range
+  const maxRow = d.prepare(
+    'SELECT MAX(invoice_number) as maxInv FROM invoice_ledger WHERE invoice_number BETWEEN ? AND ?'
+  ).get(invoiceStart, invoiceEnd);
+  const minAllowedSeq = maxRow?.maxInv ? Number(maxRow.maxInv) : invoiceStart - 1;
+  if (currentSeq < minAllowedSeq) {
+    currentSeq = minAllowedSeq;
+  }
+  if (currentSeq > invoiceEnd) {
+    return { success: false, message: 'Current sequence cannot exceed Invoice Ending Number.' };
+  }
+
+  d.prepare(`
+    UPDATE terminal_config SET
+      terminal_id = ?,
+      terminal_name = ?,
+      invoice_start = ?,
+      invoice_end = ?,
+      current_invoice_seq = ?,
+      cloud_reporting_enabled = ?,
+      heartbeat_interval_minutes = ?,
+      updated_at = ?
+    WHERE id = 1
+  `).run(
+    terminalId,
+    terminalName,
+    invoiceStart,
+    invoiceEnd,
+    currentSeq,
+    cloudEnabled,
+    heartbeatMins,
+    new Date().toISOString()
+  );
+
+  return { success: true, config: sqliteGetTerminalConfig() };
+}
+
+export function sqliteUpdateTerminalSyncStatus(lastSuccessfulSyncAt) {
+  const d = initSqliteDb();
+  const ts = lastSuccessfulSyncAt || new Date().toISOString();
+  d.prepare('UPDATE terminal_config SET last_successful_sync_at = ?, updated_at = ? WHERE id = 1').run(ts, ts);
+  return { success: true, lastSuccessfulSyncAt: ts };
+}
+
+export function sqliteReconcileInvoiceSequence(confirmedCurrentSeq) {
+  const d = initSqliteDb();
+  const cfg = d.prepare('SELECT * FROM terminal_config WHERE id = 1').get();
+  const maxRow = d.prepare(
+    'SELECT MAX(invoice_number) as maxInv FROM invoice_ledger WHERE invoice_number BETWEEN ? AND ?'
+  ).get(cfg.invoice_start, cfg.invoice_end);
+  const minAllowed = maxRow?.maxInv ? Number(maxRow.maxInv) : Number(cfg.invoice_start) - 1;
+  const seq = Number(confirmedCurrentSeq);
+  if (!Number.isInteger(seq) || seq < minAllowed || seq > Number(cfg.invoice_end)) {
+    return {
+      success: false,
+      message: `Confirmed sequence must be between ${minAllowed} and ${cfg.invoice_end}.`
+    };
+  }
+  d.prepare(`
+    UPDATE terminal_config SET
+      current_invoice_seq = ?,
+      needs_seq_reconciliation = 0,
+      updated_at = ?
+    WHERE id = 1
+  `).run(seq, new Date().toISOString());
+  return { success: true, config: sqliteGetTerminalConfig() };
+}
+
+/**
+ * Atomically allocate the next continuous numerical invoice number in SQLite.
+ * Guarantees idempotency, never resets on daily closing, and never overflows into another terminal's range.
+ */
+export function sqliteAllocateInvoiceNumber({ idempotencyKey, sourceType = 'ticket', sourceId = '', amount = 0 } = {}) {
+  const d = initSqliteDb();
+  try {
+    d.exec('BEGIN IMMEDIATE;');
+
+    const cfg = d.prepare('SELECT * FROM terminal_config WHERE id = 1').get();
+    if (cfg.needs_seq_reconciliation) {
+      d.exec('ROLLBACK;');
+      return {
+        success: false,
+        code: 'RECONCILIATION_REQUIRED',
+        message: 'Database was restored from a backup. Reconcile the invoice sequence in Terminal Configuration before issuing new invoices.'
+      };
+    }
+
+    if (idempotencyKey) {
+      const existing = d.prepare('SELECT invoice_number FROM invoice_ledger WHERE idempotency_key = ?').get(String(idempotencyKey));
+      if (existing) {
+        d.exec('COMMIT;');
+        const remaining = Math.max(0, Number(cfg.invoice_end) - Number(cfg.current_invoice_seq));
+        return {
+          success: true,
+          invoiceNumber: String(existing.invoice_number),
+          numericInvoiceNumber: Number(existing.invoice_number),
+          terminalId: cfg.terminal_id,
+          idempotentHit: true,
+          remainingInvoices: remaining,
+          rangeWarning: remaining <= 1000
+        };
+      }
+    }
+
+    let nextSeq = Number(cfg.current_invoice_seq) + 1;
+    if (nextSeq < Number(cfg.invoice_start)) {
+      nextSeq = Number(cfg.invoice_start);
+    }
+
+    if (nextSeq > Number(cfg.invoice_end)) {
+      d.exec('ROLLBACK;');
+      return {
+        success: false,
+        code: 'RANGE_EXHAUSTED',
+        message: `Allocated invoice range (${cfg.invoice_start} - ${cfg.invoice_end}) is exhausted for ${cfg.terminal_id}. Please allocate a new non-overlapping range in Terminal Configuration.`
+      };
+    }
+
+    // Safety check against invoice_ledger collisions
+    while (d.prepare('SELECT 1 FROM invoice_ledger WHERE invoice_number = ?').get(nextSeq)) {
+      nextSeq++;
+      if (nextSeq > Number(cfg.invoice_end)) {
+        d.exec('ROLLBACK;');
+        return {
+          success: false,
+          code: 'RANGE_EXHAUSTED',
+          message: `Allocated invoice range (${cfg.invoice_start} - ${cfg.invoice_end}) is exhausted.`
+        };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    d.prepare('UPDATE terminal_config SET current_invoice_seq = ?, updated_at = ? WHERE id = 1').run(nextSeq, nowIso);
+    d.prepare(`
+      INSERT INTO invoice_ledger (invoice_number, idempotency_key, terminal_id, source_type, source_id, amount, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      nextSeq,
+      idempotencyKey ? String(idempotencyKey) : null,
+      cfg.terminal_id,
+      sourceType,
+      sourceId,
+      Number(amount) || 0,
+      nowIso
+    );
+
+    d.exec('COMMIT;');
+    const remaining = Math.max(0, Number(cfg.invoice_end) - nextSeq);
+    return {
+      success: true,
+      invoiceNumber: String(nextSeq),
+      numericInvoiceNumber: nextSeq,
+      terminalId: cfg.terminal_id,
+      idempotentHit: false,
+      remainingInvoices: remaining,
+      rangeWarning: remaining <= 1000
+    };
+  } catch (err) {
+    try { d.exec('ROLLBACK;'); } catch {}
+    return { success: false, code: 'DB_ERROR', message: String(err) };
+  }
 }
 
 /**
@@ -873,9 +1268,18 @@ export function sqliteRestoreBackup(filename) {
     }
 
     fs.copyFileSync(sourcePath, activeDbPath);
-    // Re-initialize connection
-    initSqliteDb();
-    return { success: true, restoredFrom: filename, restoredAt: new Date().toISOString() };
+    // Re-initialize connection and require invoice sequence reconciliation before issuing new invoices
+    const restoredDb = initSqliteDb();
+    try {
+      restoredDb.prepare('UPDATE terminal_config SET needs_seq_reconciliation = 1, updated_at = ? WHERE id = 1')
+        .run(new Date().toISOString());
+    } catch {}
+    return {
+      success: true,
+      restoredFrom: filename,
+      restoredAt: new Date().toISOString(),
+      needsSeqReconciliation: true
+    };
   } catch (err) {
     return { success: false, message: String(err) };
   }

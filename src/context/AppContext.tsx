@@ -20,6 +20,7 @@ import { syncEngine, SyncStatus } from '../lib/syncEngine';
 import { generateOfflineId, requestPersistentStorage } from '../lib/deviceSetup';
 import { salesSummaryEngine } from '../lib/salesSummaryEngine';
 import { abstractSalesEngine } from '../lib/abstractSalesEngine';
+import { fetchTerminalConfig, reserveLocalInvoiceNumberSync } from '../lib/terminalConfig';
 import {
   safeSelect,
   fetchPaginatedTable,
@@ -1242,7 +1243,11 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   // SUPABASE INITIAL LOAD & AUTOMATIC SYNC (PROTECTED AGAINST DUMMY OVERWRITES)
   // -----------------------------------------------------------------
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) return;
+    // Independent local terminal architecture: operational data is stored and loaded locally
+    // (IndexedDB + local Express/SQLite). Supabase is used strictly for Sales Abstract reporting.
+    fetchTerminalConfig().catch(() => {});
+    if (false && !isSupabaseConfigured || !supabase) return;
+    return;
 
     const loadDataFromSupabase = async () => {
       try {
@@ -1885,10 +1890,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
   // Fallback reconciliation only when Realtime is disconnected (replaces 3.5s aggressive polling)
   useEffect(() => {
-    // Pull from local Express backend on startup (Supabase initial load already handled in loadDataFromSupabase)
-    if (!isSupabaseConfigured) {
-      pullUnifiedSync(true);
-    }
+    // Pull from local Express backend on startup (independent local terminal storage)
+    pullUnifiedSync(true);
 
     const fallbackIntervalId = setInterval(() => {
       if (!syncEngine.isRealtimeConnected()) {
@@ -1898,6 +1901,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     return () => {
       clearInterval(fallbackIntervalId);
+    };
+  }, []);
+
+  // Automatically push changed Sales Abstract summaries from local app to Supabase every 30s
+  useEffect(() => {
+    if (!isSupabaseConfigured || typeof window === 'undefined') return;
+    const isLocalHost =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname === '::1' ||
+      window.location.protocol === 'file:';
+    if (!isLocalHost) return;
+
+    const pushIfOnline = () => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        abstractSalesEngine.syncChangedAbstracts(false).catch(() => {});
+      }
+    };
+
+    const initialTimer = setTimeout(pushIfOnline, 5_000);
+    const intervalId = setInterval(pushIfOnline, 30_000);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
     };
   }, []);
 
@@ -3281,10 +3309,21 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           ? (selectedUnitPrice !== undefined ? `Package: ${selectedPackageName} | Price: ₹${selectedUnitPrice} | Qty: ${data.quantity}` : (data.details || selectedPackageName))
           : data.details);
 
-    // 2. Create Booking (with snapshotted package price & discounts)
+    const invAlloc = reserveLocalInvoiceNumberSync({
+      idempotencyKey: `booking:${bookingId}`,
+      sourceType: 'booking',
+      sourceId: bookingId,
+      amount: enforcedTotalAmount
+    });
+    if (invAlloc.error) {
+      return invAlloc.error;
+    }
+
+    // 2. Create Booking (with snapshotted package price & discounts + atomic terminal invoice number)
     const newBooking: Booking = {
       id: bookingId,
       tokenNumber,
+      invoiceNumber: invAlloc.invoiceNumber,
       customerName: data.customerName,
       customerEmail: data.customerEmail,
       customerPhone: data.customerPhone,
@@ -4573,7 +4612,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const sgstAmount = Math.round((taxAmount - cgstAmount) * 100) / 100;
     const totalAmount = grandMRP;
     const taxRate = 0.05;
-    const invoiceNumber = `INV-FS-${Date.now().toString().slice(-6)}`;
+    const invAlloc = reserveLocalInvoiceNumberSync({
+      idempotencyKey: `order:${orderId}`,
+      sourceType: 'order',
+      sourceId: orderId,
+      amount: totalAmount
+    });
+    const invoiceNumber = invAlloc.invoiceNumber || String(Date.now()).slice(-7);
 
     const newOrder: FoodOrder = {
       id: orderId,
@@ -4807,7 +4852,13 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     const sgstAmount = Math.round((taxAmount - cgstAmount) * 100) / 100;
     const totalAmount = grandMRP;
     const taxRate = 0.12;
-    const invoiceNumber = `INV-GFT-${Date.now().toString().slice(-6)}`;
+    const invAlloc = reserveLocalInvoiceNumberSync({
+      idempotencyKey: `order:${orderId}`,
+      sourceType: 'order',
+      sourceId: orderId,
+      amount: totalAmount
+    });
+    const invoiceNumber = invAlloc.invoiceNumber || String(Date.now()).slice(-7);
 
     const newOrder: FoodOrder = {
       id: orderId,

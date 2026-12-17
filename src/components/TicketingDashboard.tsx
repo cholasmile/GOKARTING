@@ -13,7 +13,6 @@ import { ComboPackSalesCounter } from './ComboPackSalesCounter';
 import { printTicket } from '../lib/printTicket';
 import { BulkAddMenuModal } from './BulkAddMenuModal';
 import { FoodStreetInventoryPanel } from './admin/FoodStreetInventoryPanel';
-import { OnlineBookingsManager } from './OnlineBookingsManager';
 import { compressImageFile } from '../lib/imageUtils';
 import { INITIAL_COMBO_PACKS } from '../data/initialData';
 
@@ -30,7 +29,7 @@ export const TicketingDashboard: React.FC = () => {
   const activeComboPacks = effectiveComboPacks.filter(p => p.isActive !== false);
 
   // Active top-level subtab
-  const [activeSubTab, setActiveSubTab] = useState<'new_booking' | 'combo_pos' | 'online_bookings' | 'cafe_pos' | 'cafe_menu' | 'gift_pos' | 'gift_inventory' | 'history'>('new_booking');
+  const [activeSubTab, setActiveSubTab] = useState<'new_booking' | 'combo_pos' | 'cafe_pos' | 'cafe_menu' | 'gift_pos' | 'gift_inventory' | 'history'>('new_booking');
   const [ticketingViewMode, setTicketingViewMode] = useState<'activities' | 'combos'>('activities');
 
   // Auto-switch to appropriate role view on login
@@ -1004,17 +1003,6 @@ export const TicketingDashboard: React.FC = () => {
         </button>
 
         <button 
-          onClick={() => setActiveSubTab('online_bookings')}
-          className={`px-5 py-3 font-bold text-sm transition-all border-b-2 flex items-center gap-2 whitespace-nowrap cursor-pointer ${
-            activeSubTab === 'online_bookings' 
-              ? 'border-sky-400 text-sky-400 bg-sky-500/10 rounded-t-xl' 
-              : 'border-transparent text-[#94A3B8] hover:text-sky-400'
-          }`}
-        >
-          <Globe className="w-4 h-4 text-sky-400" /> Online Bookings & Slots
-        </button>
-
-        <button 
           onClick={() => setActiveSubTab('cafe_pos')}
           className={`px-5 py-3 font-bold text-sm transition-all border-b-2 flex items-center gap-2 whitespace-nowrap cursor-pointer ${
             activeSubTab === 'cafe_pos' 
@@ -1337,15 +1325,6 @@ export const TicketingDashboard: React.FC = () => {
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {activeSubTab === 'combo_pos' && (
         <ComboPackSalesCounter />
-      )}
-
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {/* 1.8 ONLINE BOOKINGS & CENTRAL CAPACITY MANAGER                     */}
-      {/* ═══════════════════════════════════════════════════════════════════ */}
-      {activeSubTab === 'online_bookings' && (
-        <div className="animate-fade-in">
-          <OnlineBookingsManager staffName={currentUser?.name || 'Counter Staff'} />
-        </div>
       )}
 
       {/* ═══════════════════════════════════════════════════════════════════ */}

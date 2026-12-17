@@ -460,9 +460,8 @@ class SyncEngine {
 
   public setupRealtimeSubscription(forceReconnect = false) {
     this.setupBackendSSESubscription(forceReconnect);
-    if (isSupabaseConfigured && supabase) {
-      this.setupSupabaseRealtimeSubscription(forceReconnect);
-    }
+    // Supabase Realtime is intentionally disabled: Supabase is used strictly for
+    // summarized sales reporting via abstractSalesEngine.ts, never operational tables.
   }
 
   private setupBackendSSESubscription(forceReconnect = false) {
@@ -848,10 +847,21 @@ class SyncEngine {
         console.warn('[SyncEngine] Backend /api/sync/batch not reachable or failed:', err);
       }
 
-      // 2. Supabase Sync (if configured & not quota-restricted)
-      let supabaseSuccessCount = 0;
-      const ESSENTIAL_TABLES = new Set(['bookings', 'tickets', 'payments', 'online_bookings', 'slot_capacities', 'combo_redemptions']);
-      if (isSupabaseConfigured && supabase && !supabaseTelemetry.isQuotaExceeded()) {
+      // 2. Local-only operational sync: Supabase must NEVER receive detailed operational records
+      // (invoices, tickets, customer info, inventory, staff, race records, payments, settings).
+      // Summarized sales abstracts are uploaded separately by abstractSalesEngine.ts.
+      if (apiBatchSuccess) {
+        for (const item of sortedItems) {
+          if (item.id) {
+            await db.syncQueue.update(item.id, { status: 'synced' });
+            await db.syncQueue.delete(item.id);
+            totalSynced++;
+          }
+        }
+      }
+      let supabaseSuccessCount = totalSynced;
+      const ESSENTIAL_TABLES = new Set<string>();
+      if (false && isSupabaseConfigured && supabase && !supabaseTelemetry.isQuotaExceeded()) {
         // Pre-clear local-only items if API batch succeeded, and group upserts by targetTable
         const upsertGroups = new Map<string, { item: SyncQueueItem; payload: any }[]>();
         const deleteItems: { item: SyncQueueItem; targetTable: string }[] = [];
