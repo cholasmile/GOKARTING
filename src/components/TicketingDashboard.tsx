@@ -792,7 +792,7 @@ export const TicketingDashboard: React.FC = () => {
         : [{ label: p.activityName || 'Food Items', value: `₹${p.amount}` }];
       
       printTicket({
-        receiptId: p.orderId || p.id,
+        receiptId: matchingOrder?.invoiceNumber || p.invoice_id || p.orderId || p.id,
         tokenNumber: matchingOrder?.tokenNumber || p.orderId || p.id,
         timestamp: p.timestamp || matchingOrder?.createdAt,
         activityName: 'DEUCE CAFE & FOOD STREET',
@@ -853,7 +853,7 @@ export const TicketingDashboard: React.FC = () => {
           }];
 
     printTicket({
-      receiptId: p.ticketId || `TKT-${p.bookingId}`,
+      receiptId: matchingBooking?.invoiceNumber || p.invoice_id || p.ticketId || `TKT-${p.bookingId}`,
       tokenNumber: matchingTicket?.tokenNumber || matchingBooking?.tokenNumber || p.ticketId || p.bookingId,
       timestamp: p.timestamp || matchingBooking?.bookingDate || matchingTicket?.updatedAt,
       activityName: p.activityName || 'Adventure Activity',

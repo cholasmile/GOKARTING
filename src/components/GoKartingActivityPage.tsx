@@ -1274,7 +1274,7 @@ export const GoKartingActivityPage: React.FC<ActivityPageProps> = ({ onSuccessCl
                         }, 0);
 
                         printTicket({
-                          receiptId: `TKT-${successBooking.booking.id}`,
+                          receiptId: successBooking.booking.invoiceNumber || `TKT-${successBooking.booking.id}`,
                           tokenNumber: successBooking.ticket?.tokenNumber || successBooking.booking.tokenNumber || successBooking.booking.id,
                           timestamp: successBooking.booking.bookingDate || successBooking.booking.updatedAt,
                           activityName: 'High-Octane Go-Karting',

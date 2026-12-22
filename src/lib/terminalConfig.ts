@@ -70,18 +70,57 @@ export function cacheTerminalConfig(cfg: TerminalConfig): void {
 }
 
 /**
+ * Generates a random 7-digit serial number for cash transactions,
+ * ensuring it does not fall inside the terminal's continuous UPI invoice range.
+ */
+export function generateRandomCashInvoiceNumber(): string {
+  const cfg = getDefaultTerminalConfig();
+  const start = Number(cfg.invoiceStart) || 1000001;
+  const end = Number(cfg.invoiceEnd) || 1999999;
+
+  const randomInt = (min: number, max: number): number => {
+    const span = max - min + 1;
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return min + (buf[0] % span);
+    }
+    return min + Math.floor(Math.random() * span);
+  };
+
+  for (let i = 0; i < 50; i++) {
+    const candidate = randomInt(1000000, 9999999);
+    if (candidate < start || candidate > end) {
+      return String(candidate);
+    }
+  }
+  // Fallback to 8-digit random if the 7-digit range is fully occupied
+  return String(randomInt(10000000, 99999999));
+}
+
+/**
  * Synchronously reserves the next numerical invoice number from the cached
- * terminal range (so synchronous callers get an immediate continuous number),
- * and immediately persists the allocation atomically to local SQLite via
- * /api/terminal/invoice/allocate with idempotencyKey.
+ * terminal range (so synchronous callers get an immediate continuous number)
+ * for UPI / digital transactions, or returns a random serial number for cash.
+ * For continuous serials, immediately persists the allocation atomically to local
+ * SQLite via /api/terminal/invoice/allocate with idempotencyKey.
  */
 export function reserveLocalInvoiceNumberSync(params: {
   idempotencyKey: string;
   sourceType: 'booking' | 'ticket' | 'order';
   sourceId?: string;
   amount?: number;
+  paymentMethod?: string;
   onAllocated?: (officialInvoiceNumber: string, res: InvoiceAllocationResult) => void;
-}): { invoiceNumber: string; error?: string } {
+}): { invoiceNumber: string; isRandomCash?: boolean; error?: string } {
+  const method = String(params.paymentMethod || '').trim().toLowerCase();
+  if (method === 'cash' || method === 'complimentary') {
+    return {
+      invoiceNumber: generateRandomCashInvoiceNumber(),
+      isRandomCash: true
+    };
+  }
+
   const cfg = getDefaultTerminalConfig();
   if (cfg.needsSeqReconciliation) {
     return {

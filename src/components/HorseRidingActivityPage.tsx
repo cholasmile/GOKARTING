@@ -545,7 +545,7 @@ export const HorseRidingActivityPage: React.FC<ActivityPageProps> = ({ onSuccess
                     onClick={() => {
                       const dur = selectedPackage.duration || (selectedPackage.name.match(/(?:^|[^\w])(\d+\s*(?:mins?|minutes?|hrs?|hours?))\b/i)?.[1]) || selectedRoute?.duration || '15 Mins';
                       printTicket({
-                        receiptId: `TKT-${successBooking.booking.id}`,
+                        receiptId: successBooking.booking.invoiceNumber || `TKT-${successBooking.booking.id}`,
                         tokenNumber: successBooking.ticket?.tokenNumber || successBooking.booking.tokenNumber || successBooking.booking.id,
                         timestamp: successBooking.booking.bookingDate || successBooking.booking.updatedAt,
                         activityName: horseActivity?.name || 'Royal Horse Riding',

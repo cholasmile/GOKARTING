@@ -3313,7 +3313,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       idempotencyKey: `booking:${bookingId}`,
       sourceType: 'booking',
       sourceId: bookingId,
-      amount: enforcedTotalAmount
+      amount: enforcedTotalAmount,
+      paymentMethod: data.paymentMethod
     });
     if (invAlloc.error) {
       return invAlloc.error;
@@ -3427,7 +3428,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       transactionId: txId,
       timestamp: timestamp,
       // DEUCE specific fields
-      invoice_id: `INV-B-${bookingId}`,
+      invoice_id: invAlloc.invoiceNumber || `INV-B-${bookingId}`,
       customer_id: data.customerEmail,
       currency: 'INR',
       payment_method: data.paymentMethod.toUpperCase(),
@@ -3594,9 +3595,31 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     const now = new Date().toISOString();
     const finalStatus = params.paymentStatus || 'paid';
+    const existingPayment = payments.find(p => p.bookingId === params.bookingId);
+
+    // Ensure UPI/digital settlements always receive a continuous serial invoice number,
+    // even if the pending booking was initially created with cash or without an invoiceNumber.
+    let resolvedInvoiceNumber = booking.invoiceNumber;
+    if (
+      finalStatus === 'paid' &&
+      params.method !== 'cash' &&
+      (!resolvedInvoiceNumber || existingPayment?.method === 'cash')
+    ) {
+      const invAlloc = reserveLocalInvoiceNumberSync({
+        idempotencyKey: `booking:${params.bookingId}`,
+        sourceType: 'booking',
+        sourceId: params.bookingId,
+        amount: booking.totalAmount,
+        paymentMethod: params.method
+      });
+      if (invAlloc.invoiceNumber) {
+        resolvedInvoiceNumber = invAlloc.invoiceNumber;
+      }
+    }
 
     const updatedBooking: Booking = {
       ...booking,
+      invoiceNumber: resolvedInvoiceNumber,
       paymentStatus: finalStatus,
       status: finalStatus === 'paid' ? 'confirmed' : 'reserved',
       updatedAt: now
@@ -3670,7 +3693,6 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
 
     // Update existing payment record or insert a new one synchronously so writeToLocalAndSync always receives it
     const methodVal = params.method === 'razorpay' ? 'razorpay' : params.method;
-    const existingPayment = payments.find(p => p.bookingId === params.bookingId);
 
     const finalPaymentRecord: Payment = existingPayment
       ? {
@@ -3687,6 +3709,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           razorpayPaymentId: params.razorpayPaymentId || existingPayment.razorpayPaymentId,
 
           // DEUCE specific fields
+          invoice_id: resolvedInvoiceNumber || existingPayment.invoice_id || `INV-B-${params.bookingId}`,
           payment_method: params.method.toUpperCase(),
           payment_status: finalStatus.toUpperCase(),
           gateway: params.gateway || existingPayment.gateway || (params.method === 'razorpay' ? 'Razorpay' : 'None'),
@@ -3722,7 +3745,7 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
           razorpayPaymentId: params.razorpayPaymentId,
 
           // DEUCE specific fields
-          invoice_id: `INV-B-${params.bookingId}`,
+          invoice_id: resolvedInvoiceNumber || `INV-B-${params.bookingId}`,
           customer_id: booking.customerEmail,
           currency: 'INR',
           payment_method: params.method.toUpperCase(),
@@ -4616,7 +4639,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       idempotencyKey: `order:${orderId}`,
       sourceType: 'order',
       sourceId: orderId,
-      amount: totalAmount
+      amount: totalAmount,
+      paymentMethod: finalMethod
     });
     const invoiceNumber = invAlloc.invoiceNumber || String(Date.now()).slice(-7);
 
@@ -4856,7 +4880,8 @@ export const AppProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
       idempotencyKey: `order:${orderId}`,
       sourceType: 'order',
       sourceId: orderId,
-      amount: totalAmount
+      amount: totalAmount,
+      paymentMethod: finalMethod
     });
     const invoiceNumber = invAlloc.invoiceNumber || String(Date.now()).slice(-7);
 

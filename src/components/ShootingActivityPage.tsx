@@ -580,7 +580,7 @@ export const ShootingActivityPage: React.FC<ActivityPageProps> = ({ onSuccessClo
                     onClick={() => {
                       const numShots = (selectedPackage.shots || (selectedPackage.name.match(/(?:^|[^\w])(\d+)\s*shots?\b/i)?.[1] ? Number(selectedPackage.name.match(/(?:^|[^\w])(\d+)\s*shots?\b/i)![1]) : 15));
                       printTicket({
-                        receiptId: `TKT-${successBooking.booking.id}`,
+                        receiptId: successBooking.booking.invoiceNumber || `TKT-${successBooking.booking.id}`,
                         tokenNumber: successBooking.ticket?.tokenNumber || successBooking.booking.tokenNumber || successBooking.booking.id,
                         timestamp: successBooking.booking.bookingDate || successBooking.booking.updatedAt,
                         activityName: 'Precision Air Gun Shooting',

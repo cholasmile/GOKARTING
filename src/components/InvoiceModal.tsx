@@ -35,7 +35,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({ booking, order, paym
   const { baseAmount, sgst, cgst, totalGst, total, subtotal } = getSubtotalAndTax();
 
   const handlePrint = () => {
-    const receiptId = booking ? booking.id : order?.id || 'INV';
+    const rawId = booking ? booking.id : order?.id || 'INV';
+    const receiptId = booking ? (booking.invoiceNumber || `TKT-${rawId}`) : (order?.invoiceNumber || `TKT-${rawId}`);
     const activityName = booking ? booking.activityName : order?.items?.[0]?.name || 'Deuce Park';
     const customerName = booking ? booking.customerName : order?.customerName || 'Guest';
     const printDate = booking ? booking.date : new Date().toISOString().split('T')[0];
@@ -70,8 +71,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({ booking, order, paym
         })) || [{ label: 'Food Order', value: `₹${subtotal.toFixed(2)}` }];
 
     printTicket({
-      receiptId: `TKT-${receiptId}`,
-      tokenNumber: booking?.tokenNumber || order?.tokenNumber || booking?.id || order?.id || receiptId,
+      receiptId,
+      tokenNumber: booking?.tokenNumber || order?.tokenNumber || booking?.id || order?.id || rawId,
       timestamp: booking?.bookingDate || order?.createdAt || payment?.timestamp,
       activityName,
       packageName: booking ? (booking.details || 'Standard Package') : undefined,
@@ -140,7 +141,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({ booking, order, paym
             <div className="text-right">
               <span className="text-[10px] uppercase font-bold text-[#9CA3AF]">Invoice ID</span>
               <h5 className="font-mono text-xs font-bold text-teal-700">
-                {booking ? `INV-B-${booking.id}` : `INV-F-${order?.id}`}
+                {booking ? (booking.invoiceNumber || `INV-B-${booking.id}`) : (order?.invoiceNumber || `INV-F-${order?.id}`)}
               </h5>
               <p className="text-[10px] text-[#9CA3AF] font-mono mt-0.5">
                 {new Date().toLocaleDateString('en-US', { dateStyle: 'medium' })}

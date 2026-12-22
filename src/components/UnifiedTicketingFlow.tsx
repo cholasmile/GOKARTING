@@ -1551,7 +1551,7 @@ export const UnifiedTicketingFlow: React.FC<Props> = ({ activities, onCancel }) 
                     const mainUnit = selectedPackageItems.find(i => i.unitOrDuration)?.unitOrDuration;
 
                     printTicket({
-                      receiptId: `TKT-${confirmedBooking.id}`,
+                      receiptId: confirmedBooking.invoiceNumber || `TKT-${confirmedBooking.id}`,
                       tokenNumber: confirmedTicket?.tokenNumber || confirmedBooking.tokenNumber || confirmedTicket?.id || confirmedBooking.id,
                       timestamp: confirmedBooking.bookingDate || confirmedTicket?.updatedAt || confirmedBooking.updatedAt,
                       activityName: combinedActivityNames || confirmedBooking.activityName,
@@ -1642,7 +1642,7 @@ export const UnifiedTicketingFlow: React.FC<Props> = ({ activities, onCancel }) 
                 const mainUnit = selectedPackageItems.find(i => i.unitOrDuration)?.unitOrDuration;
 
                 printTicket({
-                  receiptId: `TKT-${confirmedBooking.id}`,
+                  receiptId: confirmedBooking.invoiceNumber || `TKT-${confirmedBooking.id}`,
                   tokenNumber: confirmedTicket?.tokenNumber || confirmedBooking.tokenNumber || confirmedTicket?.id || confirmedBooking.id,
                   timestamp: confirmedBooking.bookingDate || confirmedTicket?.updatedAt || confirmedBooking.updatedAt,
                   activityName: combinedActivityNames || confirmedBooking.activityName,
